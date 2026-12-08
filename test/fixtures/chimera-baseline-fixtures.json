@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "scan_roots": [
+    {
+      "scan_id": "scan-root-complete-2026-07-21",
+      "title_id": "CUSA03041",
+      "console_id": "console-01",
+      "device_id": "dev-ps5-internal-01",
+      "volume_id": "vol-ps5-internal",
+      "path": "/mnt/PS5/Games/Star Ocean",
+      "coverage_state": "complete",
+      "observed_at": "2026-07-21T01:10:00.000Z"
+    },
+    {
+      "scan_id": "scan-root-partial-2026-07-21",
+      "title_id": "PPSA01467",
+      "console_id": "console-01",
+      "device_id": "dev-usb-ext-01",
+      "volume_id": "vol-usb-ps5",
+      "path": "F:\\PS5-Ext/Games/Returnal",
+      "coverage_state": "partial",
+      "observed_at": "2026-07-21T01:15:00.000Z"
+    },
+    {
+      "scan_id": "scan-root-inaccessible-2026-07-21",
+      "title_id": "NPWR20000_00",
+      "console_id": "console-02",
+      "device_id": "dev-usb-ext-02",
+      "volume_id": "vol-usb-disconnected",
+      "path": "H:\\PS5/Games",
+      "coverage_state": "inaccessible",
+      "observed_at": "2026-07-21T01:20:00.000Z"
+    }
+  ],
+  "installs": [
+    {
+      "install_id": "inst-0001",
+      "title_id": "CUSA03041",
+      "console_id": "console-01",
+      "source_scan_id": "scan-root-complete-2026-07-21",
+      "location": "Internal SSD",
+      "status": "installed",
+      "observed_at": "2026-07-21T01:10:00.000Z"
+    },
+    {
+      "install_id": "inst-0002",
+      "title_id": "CUSA03041",
+      "console_id": "console-01",
+      "source_scan_id": "scan-root-partial-2026-07-21",
+      "location": "Portable SSD Slot A",
+      "status": "installed",
+      "observed_at": "2026-07-21T01:15:00.000Z"
+    }
+  ],
+  "version_evidence": [
+    {
+      "title_id": "CUSA03041",
+      "version": "01.08",
+      "source": "runtime_probe",
+      "confidence": "high",
+      "seen_at": "2026-07-21T01:12:00.000Z"
+    },
+    {
+      "title_id": "PPSA01467",
+      "version": "02.03",
+      "source": "scan_metadata",
+      "confidence": "medium",
+      "seen_at": "2026-07-21T01:16:00.000Z"
+    }
+  ],
+  "devices": [
+    {
+      "device_id": "dev-ps5-internal-01",
+      "name": "PS5 Internal SSD",
+      "kind": "console_internal",
+      "availability": "online"
+    },
+    {
+      "device_id": "dev-usb-ext-01",
+      "name": "Portable SSD Ext. A",
+      "kind": "external_storage",
+      "availability": "online"
+    },
+    {
+      "device_id": "dev-usb-ext-02",
+      "name": "Portable SSD Ext. B",
+      "kind": "external_storage",
+      "availability": "disconnected"
+    }
+  ],
+  "jobs": [
+    {
+      "job_id": "job-stage-01",
+      "title_id": "CUSA03041",
+      "kind": "package_stage",
+      "status": "staged",
+      "provenance": "local_import",
+      "confidence": "high",
+      "created_at": "2026-07-21T00:50:00.000Z",
+      "updated_at": "2026-07-21T01:05:00.000Z"
+    },
+    {
+      "job_id": "job-transfer-02",
+      "title_id": "PPSA01467",
+      "kind": "transfer",
+      "status": "interrupted",
+      "provenance": "server_queue",
+      "confidence": "high",
+      "created_at": "2026-07-21T00:42:00.000Z",
+      "updated_at": "2026-07-21T01:04:00.000Z"
+    }
+  ]
+}

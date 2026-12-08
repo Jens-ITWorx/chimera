@@ -1,0 +1,15 @@
+{
+  "id": "/",
+  "name": "Chimera",
+  "short_name": "Chimera",
+  "description": "Private PS4/PS5 library and console-management platform.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#15111b",
+  "theme_color": "#15111b",
+  "orientation": "any",
+  "icons": [
+    { "src": "/build/icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

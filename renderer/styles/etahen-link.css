@@ -1,0 +1,14 @@
+.etahen-link-card { margin-bottom: 14px; border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.etahen-link-kicker { display: block; margin-bottom: 4px; color: var(--accent); font-size:11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.etahen-link-health { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.etahen-link-health-item { min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius:12px; background: color-mix(in srgb, var(--card) 88%, transparent); }
+.etahen-link-health-item span, .etahen-link-health-item strong { display: block; overflow-wrap: anywhere; }
+.etahen-link-health-item span { color: var(--text-dim); font-size:11px; }
+.etahen-link-health-item strong { margin-top: 4px; }
+.etahen-link-health-item.state-online strong { color: var(--green); }
+.etahen-link-health-item.state-offline strong { color: var(--red); }
+.etahen-link-alert { margin-top: 10px; padding: 10px 12px; border-radius:8px; background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.etahen-link-alert.is-critical { border: 2px solid var(--red); background: color-mix(in srgb, var(--red) 14%, transparent); font-weight: 700; }
+#etahen-link-root:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius:12px; }
+@media (max-width: 700px) { .etahen-link-health { grid-template-columns: 1fr; } }
+@media (prefers-reduced-motion: reduce) { .etahen-link-card *, .etahen-link-card *::before, .etahen-link-card *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; } }

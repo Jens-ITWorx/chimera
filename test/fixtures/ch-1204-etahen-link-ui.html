@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CH-1204 Chimera Link fixture</title>
+  <link rel="stylesheet" href="../../renderer/styles/base.css">
+  <link rel="stylesheet" href="../../renderer/styles/components.css">
+  <link rel="stylesheet" href="../../renderer/styles/etahen-link.css">
+</head>
+<body style="padding:24px;background:var(--bg)">
+  <main id="fixture" style="max-width:980px;margin:auto"></main>
+  <script src="../../renderer/modules/etahen-link-ux.js"></script>
+  <script>
+    ChimeraLinkUx.mount({
+      root: document.getElementById('fixture'),
+      loadStatus: async () => ({ runtime: { state: 'online', identity: { version: '2.5b' } }, agent: { state: 'online', paired: true }, lastInventory: { completedAt: 123 }, job: { state: 'recovery_required', stagedCount: 1 } }),
+    });
+  </script>
+</body>
+</html>
