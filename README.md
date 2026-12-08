@@ -1,16 +1,14 @@
-# Chimera - Public Source
+# Chimera
 
-**A self-hosted PS4/PS5 library and console operations platform.**
+**A self-hosted home for your PS4 and PS5 library, backups, and transfers.**
 
-Chimera brings library inventory, verified backups, durable transfers, media, console services and guarded operations into one browser or Electron interface. It is intended for consoles, games, backups and homebrew you are authorized to manage.
+Use the browser dashboard to check your setup, see queued work, and find your games or backups. The Electron desktop app adds local tools where their prerequisites are available.
 
-> This is the curated public source edition. Updates are generated from the private canonical repository after validation. Private history, deployment configuration, live data and third-party binaries with unverified redistribution rights are excluded.
+[Try it locally](#try-the-source-locally) · [License and third-party notices](THIRD_PARTY_NOTICES.md)
 
-## Interface
+![Chimera overview showing server status, games, transfers and backups](docs/assets/chimera-overview.jpg)
 
-![Chimera disconnected dashboard](docs/assets/chimera-overview.jpg)
-
-*Reference capture of an unconfigured, disconnected dashboard. No live console address, account or library is shown; the interface reports unavailable capabilities rather than claiming a successful connection.*
+*First-run browser dashboard captured from the December 2026 server build in an isolated installation with a fresh account and no connected console. The source snapshot in this repository has its own revision recorded in the export manifest.*
 
 ## What it does
 
@@ -31,8 +29,8 @@ The server uses authentication, CSRF protection, an encrypted secret store and e
 Requires **Node.js 24** and **npm 11**. The browser server is the simplest source-only entry point:
 
 ```bash
-git clone https://gitea.itworx.tech/Jens/chimera-Public.git
-cd chimera-Public
+git clone https://github.com/Jens-ITWorx/chimera.git
+cd chimera
 npm ci --ignore-scripts
 CHIMERA_DATA_DIR="$HOME/.local/share/chimera-evaluation" HOST=127.0.0.1 PORT=6967 npm run start:server
 ```
