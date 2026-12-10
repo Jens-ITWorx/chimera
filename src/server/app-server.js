@@ -1,14 +1,24 @@
 'use strict';
+const { L } = require('../core/localized-message');
+const { packPicture } = require('../services/companion-picture-pack');
 
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
+const { pipeline } = require('node:stream');
 const zlib = require('zlib');
+const { monitorEventLoopDelay } = require('perf_hooks');
+const { createStaticCompression, negotiateEncoding } = require('./static-compression');
+const { createProgressCoalescer } = require('./progress-coalescer');
+// The PS5 app's protocol (companion/ps5/src/companion_core.hpp protocol_version). Raise both together
+// when an answer changes shape; an older app then asks for an update instead of misreading it.
+const COMPANION_PROTOCOL = 1;
 const WebSocket = require('ws');
 const { hashPassword, verifyPassword } = require('../security/passwords');
 const { createTotpService } = require('../security/totp');
-const { mountedRoots, normalizeAllowedRoots, OPTIONAL_ROOTS } = require('../platform/data-paths');
+const { mountedRoots, normalizeAllowedRoots, OPTIONAL_ROOTS, resolveAllowedPath } = require('../platform/data-paths');
+const { createProxyTrust } = require('./proxy-trust');
 const { readBuildInfo } = require('../platform/build-info');
 const { createImportUploadService } = require('../services/import-upload-service');
 const { createImportStagingService } = require('../services/import-staging-service');
@@ -17,6 +27,9 @@ const { createImportClassifierService } = require('../services/import-classifier
 const { createPortableManifestService } = require('../services/portable-manifest-service');
 const { createMediaImportService } = require('../services/media-import-service');
 const { allowedConsoleRoute, createPayloadManagerProxy } = require('./payload-manager-proxy');
+const { createImportRoutes } = require('./import-routes');
+const { createPs5ControlRoutes } = require('./ps5-control-routes');
+const { createRememberedSessionStore } = require('./remembered-sessions');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'application/javascript; charset=utf-8',
@@ -35,33 +48,99 @@ const CSP_BASE = [
 const STRICT_CSP = [...CSP_BASE, "script-src 'self'"].join('; ');
 const LEGACY_WINDOW_CSP = [...CSP_BASE, "script-src 'self' 'unsafe-inline'"].join('; ');
 const MAX_WS_BUFFERED_BYTES = 1024 * 1024;
+const WS_HEARTBEAT_MS = 25_000;
+
+function singleByteRange(value, size) {
+  const parts = /^bytes=(\d*)-(\d*)$/.exec(value);
+  if (!parts || !Number.isSafeInteger(size) || size <= 0) return null;
+  const [, first, last] = parts;
+  if (first === '') {
+    const suffix = Number(last);
+    return Number.isSafeInteger(suffix) && suffix > 0
+      ? { start: Math.max(0, size - suffix), end: size - 1 } : null;
+  }
+  const start = Number(first);
+  const end = last === '' ? size - 1 : Number(last);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= size || end < start) return null;
+  return { start, end: Math.min(end, size - 1) };
+}
 
 function parseCookies(header = '') {
   const result = {};
   for (const pair of header.split(';')) {
     const index = pair.indexOf('=');
-    if (index > 0) result[pair.slice(0, index).trim()] = decodeURIComponent(pair.slice(index + 1).trim());
+    if (index <= 0) continue;
+    const name = pair.slice(0, index).trim();
+    try {
+      result[name] = decodeURIComponent(pair.slice(index + 1).trim());
+    } catch (error) {
+      if (!(error instanceof URIError)) throw error;
+      if (name === 'chimera_session' || name === 'porkfolio_session') return {};
+    }
   }
   return result;
 }
 
-function json(res, status, data, extraHeaders = {}) {
-  const body = Buffer.from(JSON.stringify(encodeIpcValue(data)));
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': body.length, ...extraHeaders });
-  res.end(body);
+// Binary values travel as base64 in the same shape decodeIpcValue reads; a replacer avoids copying the
+// whole answer first. Answers above 2 KB are compressed (brotli or gzip) when the browser accepts it;
+// a library page shrinks from about 900 KB to about 10-15 KB.
+function binaryReplacer(key, value) {
+  const original = this[key];
+  return Buffer.isBuffer(original) || original instanceof Uint8Array ? { __porkBinary: true, base64: Buffer.from(original).toString('base64') } : value;
+}
+const MAX_JSON_COMPRESSION_CONCURRENCY = 2;
+const MAX_JSON_COMPRESSION_REQUESTS = 16;
+const MAX_JSON_COMPRESSION_BYTES = 32 * 1024 * 1024;
+const jsonCompressionQueue = [];
+let jsonCompressionRunning = 0;
+let jsonCompressionBytes = 0;
+
+function startJsonCompression() {
+  while (jsonCompressionRunning < MAX_JSON_COMPRESSION_CONCURRENCY && jsonCompressionQueue.length) {
+    const { body, encoding, resolve, reject } = jsonCompressionQueue.shift();
+    jsonCompressionRunning++;
+    const done = (error, output) => {
+      jsonCompressionRunning--;
+      jsonCompressionBytes -= body.length;
+      if (error) reject(error); else resolve(output);
+      startJsonCompression();
+    };
+    if (encoding === 'br') zlib.brotliCompress(body, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } }, done);
+    else zlib.gzip(body, { level: 6 }, done);
+  }
 }
 
-function encodeIpcValue(value) {
-  if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
-    return { __porkBinary: true, base64: Buffer.from(value).toString('base64') };
+function compressJson(body, encoding) {
+  if (jsonCompressionRunning + jsonCompressionQueue.length >= MAX_JSON_COMPRESSION_REQUESTS
+      || jsonCompressionBytes + body.length > MAX_JSON_COMPRESSION_BYTES) return null;
+  jsonCompressionBytes += body.length;
+  return new Promise((resolve, reject) => {
+    jsonCompressionQueue.push({ body, encoding, resolve, reject });
+    startJsonCompression();
+  });
+}
+
+async function json(res, status, data, extraHeaders = {}) {
+  let body = Buffer.from(JSON.stringify(data, binaryReplacer) ?? 'null');
+  const headers = { 'Content-Type': 'application/json; charset=utf-8', Vary: 'Accept-Encoding', ...extraHeaders };
+  if (body.length > 2048) {
+    const { encoding, identityAllowed } = negotiateEncoding(res.req?.headers?.['accept-encoding']);
+    if (encoding) {
+      const pending = compressJson(body, encoding);
+      const compressed = pending ? await pending.catch(() => null) : null;
+      if (compressed) {
+        body = compressed;
+        headers['Content-Encoding'] = encoding;
+      } else if (!identityAllowed) {
+        status = 503;
+        headers['Retry-After'] = '1';
+        body = Buffer.from(JSON.stringify({ ok: false, error: L('Response compression is temporarily unavailable.', 'Antwoordcompressie is tijdelijk niet beschikbaar.') }));
+      }
+    }
   }
-  if (Array.isArray(value)) return value.map(encodeIpcValue);
-  if (value && typeof value === 'object') {
-    const output = {};
-    for (const [key, item] of Object.entries(value)) output[key] = encodeIpcValue(item);
-    return output;
-  }
-  return value;
+  if (res.destroyed || res.writableEnded) return;
+  res.writeHead(status, { ...headers, 'Content-Length': body.length });
+  res.end(body);
 }
 
 function decodeIpcValue(value) {
@@ -79,9 +158,22 @@ function redirect(res, location, status = 302) {
 }
 
 function commandErrorCode(error) {
+  if (error?.statusCode === 401 && error?.code === 'EXPERT_REAUTH_REQUIRED') return 'EXPERT_REAUTH_REQUIRED';
+  // These refusals occur before an installation operation is created. Do not turn
+  // a definite refusal into an ambiguous lost-response reconciliation in the UI.
+  if (['PS5_PKG_INSTALL_PREFLIGHT', 'PS5_FPKG_INSTALL_RUNTIME_NOT_READY', 'PS5_FPKG_DPI_V2_NOT_READY', 'PS5_PKG_PLAN_CHANGED', 'PS5_PKG_PROVIDER_CHANGED', 'PS5_PKG_TARGET_PRESENT', 'PS5_PKG_INSTALL_BUSY', 'PS5_PKG_RECONCILIATION_REQUIRED', 'PS5_PKG_COMPONENT_POST_SCAN_REQUIRED', 'PS5_PKG_INSTALL_KNOWN_REJECTED'].includes(error?.code)) return error.code;
+  if (error?.code === 'CONNECTION_CHANGE_CANCELS_JOBS') return error.code;
+  // The interface offers a specific next step for these: make a backport and rebuild, choose the
+  // game folder in the build window, or reload the changed console profile.
+  if (['PS5_PKG_FIRMWARE_TOO_NEW', 'PS5_BACKPORT_SOURCE_CHOICE', 'CONSOLE_PROFILE_CONTEXT_STALE',
+    'SETTINGS_WRITE_FAILED', 'SETTINGS_RECOVERY_REQUIRED'].includes(error?.code)) return error.code;
+  if (['PATCHDL_VERSION', 'HOMEBREW_CONTEXT_CHANGED', 'REMOTE_PLAY_CONSOLE_CHANGED', 'REMOTE_PLAY_WAKE_REQUIRED'].includes(error?.code)) return error.code;
+  // A trophy refusal keeps its own code, so the page can tell "close the game and restore" from
+  // "start the game" or "finish the setup" instead of showing one generic failure.
+  if (/^(?:PS5_TROPHY2?|PS5_UDS|UDS|PS5_FOREGROUND|NATIVE_PS5_UNLOCK|KSTUFF_TROPHY)_[A-Z0-9_]{1,80}$/.test(String(error?.code || ''))) return error.code;
   const message = String(error?.message || '');
-  if (error?.code === 'NOT_CONFIGURED' || /niet geconfigureerd|ontbreekt|(?:stel|configureer) eerst/i.test(message)) return 'NOT_CONFIGURED';
-  if (error?.code === 'ECONNREFUSED' || error?.code === 'ETIMEDOUT' || /niet bereikbaar|niet verbonden|offline|ECONNREFUSED|timed? out|reageerde niet op tijd/i.test(message)) return 'UNAVAILABLE';
+  if (error?.code === 'NOT_CONFIGURED' || /niet geconfigureerd|ontbreekt|(?:stel|configureer) eerst|not configured|is missing|^(?:configure|set) .* first\b/i.test(message)) return 'NOT_CONFIGURED';
+  if (error?.code === 'ECONNREFUSED' || error?.code === 'ETIMEDOUT' || /niet bereikbaar|niet verbonden|offline|ECONNREFUSED|timed? out|reageerde niet op tijd|not reachable|not connected|did not respond in time/i.test(message)) return 'UNAVAILABLE';
   if (/HTTP (?:403|429|5\d\d)|rate.?limit/i.test(message)) return 'UPSTREAM_UNAVAILABLE';
   return 'COMMAND_FAILED';
 }
@@ -105,7 +197,7 @@ function readJson(req, maxBytes = 1024 * 1024) {
     req.on('end', () => {
       if (settled) return;
       try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}); }
-      catch (_) { reject(Object.assign(new Error('Ongeldige JSON.'), { statusCode: 400 })); }
+      catch (_) { reject(Object.assign(new Error(L('Invalid JSON.', 'Ongeldige JSON.')), { statusCode: 400 })); }
     });
     req.on('error', error => { if (!settled) reject(error); });
   });
@@ -160,6 +252,9 @@ function formatCapacity(totalBytes, freeBytes) {
   };
 }
 
+const { createArtworkThumbnails, THUMBNAIL_WIDTHS } = require('../services/artwork-thumbnails');
+const CACHE_INLINE_MEDIA = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.mp4', '.webm', '.mov', '.mkv', '.m4a', '.mp3', '.wav', '.ogg']);
+
 function createRateLimiter({ attempts = 5, windowMs = 15 * 60 * 1000 } = {}) {
   const entries = new Map();
   return {
@@ -181,7 +276,16 @@ function createRateLimiter({ attempts = 5, windowMs = 15 * 60 * 1000 } = {}) {
 }
 
 function createAppServer({ appRoot, paths, settings, secrets, registry, logger, ftp, capabilities, version }) {
+  const artworkThumbnails = createArtworkThumbnails({ directory: path.join(paths.cache, 'artwork-thumbnails'), logger });
   const totp = createTotpService({ settings, secrets });
+  // How long the server was stuck at worst in the last ten minutes: the readiness check reports it, so a
+  // freeze shows up in monitoring instead of only when someone notices the page hangs.
+  const loopDelay = monitorEventLoopDelay({ resolution: 50 });
+  loopDelay.enable();
+  let loopWorstMs = 0;
+  const loopWindow = setInterval(() => { loopWorstMs = Math.round(loopDelay.max / 1e6); loopDelay.reset(); }, 10 * 60 * 1000);
+  loopWindow.unref?.();
+  const stuckMs = () => Math.max(loopWorstMs, Math.round(loopDelay.max / 1e6));
   const sessions = new Map();
   let setupInProgress = false;
   const sockets = new Set();
@@ -193,17 +297,28 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
     wsDisconnects: 0,
     slowClientsClosed: 0,
   };
+  const staticCompression = createStaticCompression();
   registry.transportMetrics = () => ({
     ...transportMetrics,
+    compression: staticCompression.metrics(),
     wsActive: sockets.size,
     staticCacheHitRatio: transportMetrics.staticCacheRequests
       ? transportMetrics.staticCacheHits / transportMetrics.staticCacheRequests
       : 0,
   });
-  const payloadManagerProxy = createPayloadManagerProxy({ settings, logger });
+  // Console proxy grants end with the Chimera session that issued them.
+  const sessionActive = id => [...sessions.values()].some(session => session.id === id && session.expiresAt > Date.now());
+  // Live updates stop with the session: sockets are bound to the session that opened them.
+  function closeEndedSessionSockets() {
+    for (const ws of sockets) if (!sessionActive(ws.chimeraSessionId)) {
+      try { ws.close(4401, 'Session ended'); } catch (_) { ws.terminate?.(); }
+    }
+  }
+  const payloadManagerProxy = createPayloadManagerProxy({ settings, logger, sessionActive });
   const elfArsenalProxy = createPayloadManagerProxy({
     settings,
     logger,
+    sessionActive,
     prefix: '/ps5-proxy/elf-arsenal',
     serviceName: 'ELF Arsenal',
     portSetting: 'elfArsenal.port',
@@ -211,8 +326,13 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
     routeAllowed: allowedConsoleRoute,
   });
   const loginLimiter = createRateLimiter();
+  // Per-account backoff is independent of the client address, so rotating addresses cannot
+  // buy unlimited password guesses.
+  const accountLoginLimiter = createRateLimiter({ attempts: 10, windowMs: 15 * 60 * 1000 });
   const setupLimiter = createRateLimiter({ attempts: 10, windowMs: 10 * 60 * 1000 });
   const remotePlayWorkerLimiter = createRateLimiter({ attempts: 2_000, windowMs: 10 * 60 * 1000 });
+  const companionLimiter = createRateLimiter({ attempts: 300, windowMs: 10 * 60 * 1000 });
+  const ps5ControlRoutes = createPs5ControlRoutes({ registry, json, requestIp: req => requestIp(req), logger, createRateLimiter, originAllowed: req => originAllowed(req) });
   const importUploads = createImportUploadService({
     root: path.join(paths.root, 'import', '.uploads'),
     emit(channel, payload) {
@@ -220,22 +340,61 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
       if (outcome.closed) transportMetrics.slowClientsClosed += outcome.closed;
     },
   });
+  // Commands that declare stagedUploadMaxBytes take their file as a completed, owner-bound upload
+  // from the streamed import store; inline binary in the JSON body is refused for them.
+  function resolveStagedCommandUpload(command, input, owner) {
+    const limit = typeof registry.stagedUploadLimit === 'function' ? registry.stagedUploadLimit(command) : 0;
+    const invalid = message => Object.assign(new Error(message), { statusCode: 400, code: 'STAGED_UPLOAD_INVALID' });
+    const isObject = input && typeof input === 'object' && !Array.isArray(input) && !Buffer.isBuffer(input);
+    if (!isObject || (!limit && input.stagedUpload === undefined)) return { input };
+    if (!limit) throw invalid('This command does not accept uploaded files.');
+    if (input.data !== undefined && input.data !== null) throw invalid('Upload the file first; inline file data is not accepted.');
+    if (input.stagedUpload === undefined) return { input };
+    const reference = input.stagedUpload || {};
+    let upload;
+    try { upload = importUploads.openUploaded(String(reference.uploadSessionId || ''), owner); }
+    catch (error) { throw invalid(error.message); }
+    const file = upload.files.length === 1 ? upload.files[0] : null;
+    if (!file || file.id !== String(reference.fileId || '')) throw invalid('Select exactly one uploaded file.');
+    if (file.size > limit) throw invalid(`The uploaded file exceeds the ${limit}-byte limit for this command.`);
+    const data = fs.readFileSync(file.path);
+    if (data.length !== file.size) throw invalid('The uploaded file changed after staging.');
+    const { stagedUpload: _reference, ...rest } = input;
+    return { input: { ...rest, data }, uploadSessionId: upload.id };
+  }
   const mediaImports = registry.mediaImports || createMediaImportService({ root: path.join(paths.root, 'media-imports') });
   const managedImportRoots = () => {
-    const configured = Array.isArray(settings.get('import.managedRoots', [])) ? settings.get('import.managedRoots', []) : [];
+    const configured = settings.get('import.managedRoots', undefined);
+    const ownedDefault = configured === undefined;
+    const candidates = ownedDefault
+      ? [{ id: 'managed-imports', label: L('Managed imports', 'Beheerde imports'), path: path.join(paths.root, 'managed-imports') }]
+      : Array.isArray(configured) ? configured : [];
     const allowed = normalizeAllowedRoots(settings.get('allowedRoots', null), paths.root);
-    return configured.filter(item => {
+    return candidates.filter(item => {
       if (!item || typeof item !== 'object' || !item.path || !String(item.id || '').trim()) return false;
       const candidate = path.resolve(String(item.path));
       return allowed.some(root => {
         const relative = path.relative(root, candidate);
         return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
       });
+    }).flatMap(item => {
+      try {
+        const candidate = resolveAllowedPath(String(item.path), allowed, { fallbackRoot: paths.root });
+        if (ownedDefault) fs.mkdirSync(candidate, { recursive: true, mode: 0o750 });
+        if (!fs.existsSync(candidate) || !fs.statSync(candidate).isDirectory()) return [];
+        // Recheck after creation: a library must not escape through a symlink.
+        const canonical = resolveAllowedPath(candidate, allowed, { fallbackRoot: paths.root });
+        return [{ ...item, path: canonical }];
+      } catch (error) {
+        logger.warn?.('Managed import destination unavailable', { code: error.code || 'IMPORT_ROOT_CONFINEMENT' });
+        return [];
+      }
     });
   };
   const importJobs = createImportStagingService({
     root: path.join(paths.root, 'import', '.staging'),
     uploadStore: importUploads,
+    reservationService: registry.storageReservations,
     managedRoots: managedImportRoots,
     emit(channel, payload) {
       const outcome = broadcastToSockets(sockets, JSON.stringify({ channel, args: [payload] }));
@@ -251,8 +410,19 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
   });
   const importClassifier = createImportClassifierService({ stagingStore: importJobs });
   const portableManifests = createPortableManifestService({ stagingStore: importJobs });
+  const handleImportRoute = createImportRoutes({
+    importUploads, importJobs, archiveWorker, importClassifier, portableManifests, mediaImports,
+    managedImportRoots, registry, logger, json, readJson, originAllowed, csrfAllowed, requestIp,
+  });
   const sessionTtlMs = Number(process.env.SESSION_TTL_MS || 12 * 60 * 60 * 1000);
   const maxSessions = Math.max(1, Math.min(128, Number(process.env.CHIMERA_MAX_SESSIONS || 32)));
+  // "Keep me signed in": a longer sliding lifetime that survives restarts and deploys (2026-11-11).
+  const rememberTtlMs = Number(process.env.CHIMERA_REMEMBER_TTL_MS || 30 * 24 * 60 * 60 * 1000);
+  const remembered = createRememberedSessionStore({
+    file: path.join(paths.config || path.join(paths.root, 'config'), 'remembered-sessions.json'), maxEntries: maxSessions,
+    warn: code => logger.warn('remembered_session_write_failed', { code }),
+  });
+  const ttlFor = session => (session.remember ? rememberTtlMs : sessionTtlMs);
   const envValue = (chimeraName, legacyName, fallback) => process.env[chimeraName] || process.env[legacyName] || fallback;
   const trustProxy = envValue('CHIMERA_TRUST_PROXY', 'PORKFOLIO_TRUST_PROXY', '0') === '1';
   const publicOriginValue = envValue('CHIMERA_PUBLIC_ORIGIN', 'PORKFOLIO_PUBLIC_ORIGIN', '').trim();
@@ -260,23 +430,39 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
   if (publicOriginValue) {
     publicOrigin = new URL(publicOriginValue);
     if (publicOrigin.protocol !== 'https:' || publicOrigin.username || publicOrigin.password || publicOrigin.pathname !== '/' || publicOrigin.search || publicOrigin.hash) {
-      throw new Error('CHIMERA_PUBLIC_ORIGIN moet een HTTPS-origin zonder pad zijn, bijvoorbeeld https://chimera.example.test.');
+      throw new Error(L('CHIMERA_PUBLIC_ORIGIN must be an HTTPS origin without a path, for example https://chimera.example.test.', 'CHIMERA_PUBLIC_ORIGIN moet een HTTPS-origin zonder pad zijn, bijvoorbeeld https://chimera.example.test.'));
     }
   }
   const secureCookies = publicOrigin !== null || envValue('CHIMERA_COOKIE_SECURE', 'PORKFOLIO_COOKIE_SECURE', '0') === '1';
   const build = readBuildInfo();
+  const assetVersion = build.id && build.id !== 'development' ? build.id : '';
   const configuredHosts = envValue('CHIMERA_ALLOWED_HOSTS', 'PORKFOLIO_ALLOWED_HOSTS', 'localhost,127.0.0.1,chimera')
     .split(',').map(value => value.trim().toLowerCase()).filter(Boolean);
   if (publicOrigin && !configuredHosts.includes(publicOrigin.host.toLowerCase())) configuredHosts.push(publicOrigin.host.toLowerCase());
 
+  // CHIMERA_TRUSTED_PROXIES (comma-separated peer addresses) limits forwarding headers to the real
+  // reverse proxy; without it every peer is trusted, as before, but only the hop the proxy appended
+  // counts: values to its left are supplied by the client and must not choose the rate-limit key.
+  const trustedProxies = envValue('CHIMERA_TRUSTED_PROXIES', 'PORKFOLIO_TRUSTED_PROXIES', '')
+    .split(',').map(value => value.trim()).filter(Boolean);
+  const proxyPeerTrusted = createProxyTrust({ enabled: trustProxy, trustedProxies });
+  function forwardedHeadersTrusted(req) {
+    return proxyPeerTrusted(req.socket.remoteAddress);
+  }
+
+  function lastForwardedValue(req, header) {
+    const values = String(req.headers[header] || '').split(',').map(value => value.trim()).filter(Boolean);
+    return values[values.length - 1] || '';
+  }
+
   function requestIp(req) {
-    if (trustProxy) return String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress;
+    if (forwardedHeadersTrusted(req)) return lastForwardedValue(req, 'x-forwarded-for') || req.socket.remoteAddress;
     return req.socket.remoteAddress || 'unknown';
   }
 
   function requestIsSecure(req) {
     if (req.socket.encrypted) return true;
-    return trustProxy && String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
+    return forwardedHeadersTrusted(req) && lastForwardedValue(req, 'x-forwarded-proto').toLowerCase() === 'https';
   }
 
   function hostAllowed(req) {
@@ -292,31 +478,59 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
     catch (_) { return false; }
   }
 
-  function getSession(req) {
+  function sessionToken(req) {
     const cookies = parseCookies(req.headers.cookie);
-    const token = cookies.chimera_session || cookies.porkfolio_session;
-    const session = token ? sessions.get(token) : null;
+    return cookies.chimera_session || cookies.porkfolio_session;
+  }
+
+  function persistRememberedExpert(token, session, retryPending = false) {
+    if (session.remember) {
+      const until = session.expertMode === true && session.expertModeRemembered === true ? session.expertModeExpiresAt : null;
+      remembered.setExpert(token, until, retryPending);
+    }
+  }
+
+  function getSession(req) {
+    const token = sessionToken(req);
+    let session = token ? sessions.get(token) : null;
+    if (!session && token) session = restoreRememberedSession(token);
     if (!session) return null;
     if (session.expiresAt <= Date.now()) {
       sessions.delete(token);
+      if (session.remember) remembered.forget(token);
       return null;
     }
-    session.expiresAt = Date.now() + sessionTtlMs;
+    session.expiresAt = Date.now() + ttlFor(session);
     session.lastSeenAt = Date.now();
+    if (session.remember) remembered.touch(token, session);
     if (session.expertMode === true && (!Number.isSafeInteger(session.expertModeExpiresAt) || session.expertModeExpiresAt <= Date.now())) {
       session.expertMode = false;
       session.expertModeExpiresAt = null;
+      session.expertModeRemembered = false;
     }
+    // Expert mode kept on this device survives a restart; any other grant does not.
+    persistRememberedExpert(token, session);
     return session;
   }
 
-  function createSession(username, req) {
+  // A remembered session comes back after a restart only for the current administrator account.
+  function restoreRememberedSession(token) {
+    const stored = remembered.restore(token);
+    if (!stored) return null;
+    if (stored.username !== settings.get('admin.username', '')) { remembered.forget(token); return null; }
+    const expertUntil = Number.isSafeInteger(stored.expertUntil) && stored.expertUntil > Date.now() ? stored.expertUntil : null;
+    const session = { ...stored, role: 'admin', csrf: crypto.randomBytes(24).toString('base64url'), expertMode: expertUntil !== null, expertModeExpiresAt: expertUntil, expertModeRemembered: expertUntil !== null, remember: true };
+    sessions.set(token, session);
+    return session;
+  }
+
+  function createSession(username, req, { remember = false } = {}) {
     const token = crypto.randomBytes(32).toString('base64url');
     const now = Date.now();
     const session = {
       id: crypto.randomUUID(), username, role: 'admin', csrf: crypto.randomBytes(24).toString('base64url'),
-      createdAt: now, authenticatedAt: now, lastSeenAt: now, expiresAt: now + sessionTtlMs,
-      expertMode: false, expertModeExpiresAt: null,
+      createdAt: now, authenticatedAt: now, lastSeenAt: now, expiresAt: now + (remember ? rememberTtlMs : sessionTtlMs),
+      expertMode: false, expertModeExpiresAt: null, remember: remember === true,
       ip: req ? String(requestIp(req) || 'unknown').slice(0, 128) : 'unknown',
       userAgent: req ? String(req.headers['user-agent'] || 'Onbekende browser').slice(0, 256) : 'Onbekende browser',
     };
@@ -327,6 +541,7 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
       sessions.delete(oldest[0]);
     }
     sessions.set(token, session);
+    if (session.remember) remembered.remember(token, session);
     return { token, session };
   }
 
@@ -337,6 +552,7 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
   }
 
   function sessionCookie(token, maxAge = Math.floor(sessionTtlMs / 1000)) {
+    // A remembered session sets a persistent cookie; a normal one keeps the session lifetime.
     return `chimera_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secureCookies ? '; Secure' : ''}`;
   }
 
@@ -357,65 +573,63 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
     if (secureCookies) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   }
 
-  function serveFile(req, res, filePath, cache = false) {
-    if (!filePath || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return false;
-    const stat = fs.statSync(filePath);
+  function serveFile(req, res, filePath, cache = false, override = {}) {
+    const stat = filePath ? fs.statSync(filePath, { throwIfNoEntry: false }) : null;
+    if (!stat?.isFile()) return false;
     let start = 0;
     let end = stat.size - 1;
     let status = 200;
     const range = String(req.headers.range || '');
     if (range) {
-      const match = range.match(/^bytes=(\d*)-(\d*)$/);
-      if (!match) {
+      const selected = singleByteRange(range, stat.size);
+      if (!selected) {
         res.writeHead(416, { 'Content-Range': `bytes */${stat.size}`, 'Content-Length': 0 });
         res.end();
         return true;
       }
-      if (match[1]) start = Number(match[1]);
-      if (match[2]) end = Number(match[2]);
-      if (!match[1] && match[2]) start = Math.max(0, stat.size - Number(match[2]));
-      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || start >= stat.size) {
-        res.writeHead(416, { 'Content-Range': `bytes */${stat.size}`, 'Content-Length': 0 });
-        res.end();
-        return true;
-      }
-      end = Math.min(end, stat.size - 1);
+      ({ start, end } = selected);
       status = 206;
     }
     const headers = {
-      'Content-Type': MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream',
+      'Content-Type': override.contentType || MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream',
       'Content-Length': Math.max(0, end - start + 1),
-      'Cache-Control': cache ? 'public, max-age=3600' : 'private, no-cache',
+      'Cache-Control': override.cacheControl || (cache ? 'public, max-age=3600' : 'private, no-cache'),
+      ...(override.headers || {}),
       'Accept-Ranges': 'bytes',
       'ETag': `W/"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`,
       'Last-Modified': stat.mtime.toUTCString(),
     };
+    const extension = path.extname(filePath).toLowerCase();
+    const compressible = ['.html', '.js', '.css', '.json', '.svg', '.webmanifest'].includes(extension);
+    if (compressible) headers.Vary = headers.Vary ? `${headers.Vary}, Accept-Encoding` : 'Accept-Encoding';
     if (cache) transportMetrics.staticCacheRequests += 1;
     if (status === 200 && (req.headers['if-none-match'] === headers.ETag || (!req.headers['if-none-match'] && req.headers['if-modified-since'] && Date.parse(req.headers['if-modified-since']) >= Math.trunc(stat.mtimeMs / 1000) * 1000))) {
       if (cache) transportMetrics.staticCacheHits += 1;
-      res.writeHead(304, { 'Cache-Control': headers['Cache-Control'], 'ETag': headers.ETag, 'Last-Modified': headers['Last-Modified'] });
+      res.writeHead(304, { 'Cache-Control': headers['Cache-Control'], 'ETag': headers.ETag, 'Last-Modified': headers['Last-Modified'], ...(headers.Vary ? { Vary: headers.Vary } : {}) });
       res.end();
       return true;
     }
-    const extension = path.extname(filePath).toLowerCase();
-    const compressible = ['.html', '.js', '.css', '.json', '.svg', '.webmanifest'].includes(extension);
-    const acceptedEncoding = String(req.headers['accept-encoding'] || '');
-    const encoding = status === 200 && stat.size >= 1024 && compressible
-      ? (/\bbr\b/.test(acceptedEncoding) ? 'br' : /\bgzip\b/.test(acceptedEncoding) ? 'gzip' : null)
-      : null;
+    const negotiation = negotiateEncoding(req.headers['accept-encoding']);
+    const encoding = status === 200 && stat.size >= 1024 && compressible ? negotiation.encoding : null;
+    if (!encoding && !negotiation.identityAllowed) { res.writeHead(406, { Vary: 'Accept-Encoding', 'Content-Length': 0 }); res.end(); return true; }
     if (encoding) {
       delete headers['Content-Length'];
       headers['Content-Encoding'] = encoding;
-      headers.Vary = 'Accept-Encoding';
+      if (req.method === 'HEAD') { res.writeHead(status, headers); res.end(); return true; }
+      const encoded = staticCompression.get(filePath, stat, encoding);
+      if (encoded) {
+        encoded.then(body => { if (!res.destroyed) { res.writeHead(status, { ...headers, 'Content-Length': body.length }); res.end(body); } }).catch(error => res.destroy(error));
+        return true;
+      }
+      delete headers['Content-Encoding'];
+      headers['Content-Length'] = stat.size;
+      if (!negotiation.identityAllowed) { res.writeHead(503, { 'Retry-After': '1', Vary: 'Accept-Encoding', 'Content-Length': 0 }); res.end(); return true; }
     }
     if (status === 206) headers['Content-Range'] = `bytes ${start}-${end}/${stat.size}`;
     res.writeHead(status, headers);
-    if (req.method === 'HEAD') { res.end(); return true; }
+    if (req.method === 'HEAD' || stat.size === 0) { res.end(); return true; }
     const stream = fs.createReadStream(filePath, { start, end });
-    stream.on('error', error => res.destroy(error));
-    if (encoding === 'br') stream.pipe(zlib.createBrotliCompress()).pipe(res);
-    else if (encoding === 'gzip') stream.pipe(zlib.createGzip()).pipe(res);
-    else stream.pipe(res);
+    pipeline(stream, res, error => { if (error && !res.destroyed) res.destroy(error); });
     return true;
   }
 
@@ -433,31 +647,65 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
     return tokenMatches(req.headers['x-chimera-bootstrap-token'], bootstrapToken());
   }
 
+  function latestAndroidApk() {
+    const directory = paths.cache && safeStaticPath(paths.cache, 'android');
+    if (!directory) return '';
+    let entries;
+    try { entries = fs.readdirSync(directory, { withFileTypes: true }); }
+    catch { return ''; }
+    return entries.filter(entry => entry.isFile() && /^Chimera-Android-\d{1,8}\.\d{1,8}\.\d{1,8}\.apk$/.test(entry.name))
+      .map(entry => ({ name: entry.name, version: entry.name.match(/\d+/g).map(Number) }))
+      .sort((a, b) => b.version[0] - a.version[0] || b.version[1] - a.version[1] || b.version[2] - a.version[2])[0]?.name || '';
+  }
+
+  // The shell HTML is rendered once per file and Android release version: the ETag is the hash of the
+  // rendered body, so an unchanged build answers 304, and the compressed variants are kept with it.
+  // In a real build (not 'development') the renderer's own stylesheets and scripts get ?b=<build>,
+  // and those exact URLs may be cached for a year; any other URL keeps revalidating.
+  const renderedHtml = new Map();
+  function renderHtml(filePath) {
+    const stat = fs.statSync(filePath);
+    const apk = filePath === path.join(appRoot, 'renderer', 'index.html') ? latestAndroidApk() : '';
+    const key = `${stat.size}|${stat.mtimeMs}|${stat.ctimeMs}|${apk}`;
+    const cached = renderedHtml.get(filePath);
+    if (cached?.key === key) return cached;
+    const iconSrc = `/build/icon.png?v=${encodeURIComponent(build.id || build.revision || 'development')}`;
+    let text = fs.readFileSync(filePath, 'utf8').replaceAll('__CHIMERA_ICON_SRC__', iconSrc);
+    text = text.replaceAll('__CHIMERA_ASSET_VERSION__', assetVersion || '');
+    text = text.replace('<!-- CHIMERA_ANDROID_DOWNLOAD -->', apk ? `
+        <div class="card" id="settings-android-download" data-settings-category="setup">
+          <div class="card-header"><h3 data-i18n="settings.android.title">Chimera for Android</h3></div>
+          <div class="btn-row"><a class="btn btn-accent" href="/pork-cache/android/${encodeURIComponent(apk)}" download data-i18n="settings.android.download">Download Android app</a></div>
+        </div>` : '');
+    if (assetVersion) text = text.replace(/(<link rel="stylesheet" href="|<script src=")((?:styles\/[\w.-]+\.css)|bootstrap\.js)"/g, (_, prefix, src) => `${prefix}${src}?b=${encodeURIComponent(assetVersion)}"`);
+    const body = Buffer.from(text, 'utf8');
+    const entry = {
+      key, body,
+      etag: `"${crypto.createHash('sha256').update(body).digest('base64url').slice(0, 27)}"`,
+      br: zlib.brotliCompressSync(body, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } }),
+      gzip: zlib.gzipSync(body, { level: 9 }),
+    };
+    renderedHtml.set(filePath, entry);
+    return entry;
+  }
   function serveRendererHtml(req, res, filePath) {
     if (!filePath || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return false;
-    const iconSrc = `/build/icon.png?v=${encodeURIComponent(build.id || build.revision || 'development')}`;
-    const body = Buffer.from(
-      fs.readFileSync(filePath, 'utf8').replaceAll('__CHIMERA_ICON_SRC__', iconSrc),
-      'utf8',
-    );
+    const rendered = renderHtml(filePath);
     const headers = {
       'Content-Type': 'text/html; charset=utf-8',
-      'Content-Length': body.length,
       'Cache-Control': 'private, no-cache',
-      'Accept-Ranges': 'bytes',
-      'ETag': `W/"${body.length.toString(16)}-${Math.trunc(Date.now() / 1000).toString(16)}"`,
-      'Last-Modified': new Date().toUTCString(),
+      'ETag': rendered.etag,
+      Vary: 'Accept-Encoding',
     };
-    if (req.headers['if-none-match'] === headers.ETag) {
-      res.writeHead(304, {
-        'Cache-Control': headers['Cache-Control'],
-        'ETag': headers['ETag'],
-        'Last-Modified': headers['Last-Modified'],
-      });
+    if (String(req.headers['if-none-match'] || '').split(',').map(value => value.trim().replace(/^W\//, '')).includes(rendered.etag)) {
+      res.writeHead(304, headers);
       res.end();
       return true;
     }
-    res.writeHead(200, headers);
+    const { encoding, identityAllowed } = negotiateEncoding(req.headers['accept-encoding']);
+    if (!encoding && !identityAllowed) { res.writeHead(406, { Vary: 'Accept-Encoding', 'Content-Length': 0 }); res.end(); return true; }
+    const body = encoding ? rendered[encoding] : rendered.body;
+    res.writeHead(200, { ...headers, ...(encoding ? { 'Content-Encoding': encoding } : {}), 'Content-Length': body.length });
     if (req.method === 'HEAD') {
       res.end();
       return true;
@@ -467,10 +715,11 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
   }
 
   function readinessRoots() {
-    const configuredRoots = Array.isArray(settings.get('allowedRoots', null)) && settings.get('allowedRoots', null).length
-      ? settings.get('allowedRoots', null).map(value => path.resolve(String(value)))
-      : [paths.root, ...OPTIONAL_ROOTS].map(value => path.resolve(String(value)));
-    const resolvedRoots = [...new Set(configuredRoots)];
+    const rootPath = path.resolve(paths.root);
+    const allowed = settings.get('allowedRoots', null);
+    const configuredRoots = Array.isArray(allowed) && allowed.length ? allowed : [];
+    const requiredRoots = new Set([rootPath, ...configuredRoots.map(value => path.resolve(String(value)))]);
+    const resolvedRoots = [...new Set([...requiredRoots, ...(!configuredRoots.length ? OPTIONAL_ROOTS.map(value => path.resolve(value)) : [])])];
     const roots = resolvedRoots.map(root => {
       const entry = {
         path: root,
@@ -483,11 +732,11 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
         filesystem: 'unknown',
         capacity: null,
         scan: { state: 'unknown', last_scanned: null, evidence: [] },
-        policy: root === paths.root ? 'data-root' : null,
+        policy: root === rootPath ? 'data-root' : null,
       };
       try {
         const stat = fs.statSync(root);
-        if (!stat.isDirectory()) throw new Error('Pad is geen map.');
+        if (!stat.isDirectory()) throw new Error(L('Path is not a folder.', 'Pad is geen map.'));
         entry.mounted = true;
         entry.state = 'mounted';
         entry.readable = (() => {
@@ -527,7 +776,7 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
     const notMountedCount = roots.filter(root => root.state === 'not-mounted').length;
     const accidentalEmptyCount = roots.filter(root => root.accidentalEmpty).length;
     return {
-      ready: roots.some(root => root.state === 'mounted') && inaccessibleCount === 0 && notMountedCount === 0,
+      ready: roots.every(root => !requiredRoots.has(root.path) || (root.state === 'mounted' && (root.path !== rootPath || root.writable))),
       counts: { total: roots.length, mounted: mountedCount, inaccessible: inaccessibleCount, notMounted: notMountedCount, accidentalEmpty: accidentalEmptyCount },
       roots,
       scannedAt: null,
@@ -540,26 +789,83 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
     return { configured: Boolean(settings.get('admin.passwordHash', '')), dataRoot: paths.root, volumes: readiness.roots, readiness, capabilities, defaultLanguage: 'en' };
   }
 
+  async function companionRoute(req, res, url, pathname, limiterKey) {
+    if (!companionLimiter.consume(limiterKey)) {
+      // Logged, so "the TV shows an error" can be told apart from a Chimera that did not answer.
+      logger.info('Companionverzoek geweigerd', { pathname, ip: limiterKey, code: 'COMPANION_TOO_MANY_REQUESTS' });
+      return json(res, 429, { ok: false, error: L('Too many requests.', 'Te veel verzoeken.'), code: 'COMPANION_TOO_MANY_REQUESTS' }, { 'Cache-Control': 'no-store' });
+    }
+    try {
+      const body = req.method === 'POST' ? await readJson(req, 16 * 1024) : {};
+      const result = await registry.companion.handleRequest({ method: req.method, pathname, headers: { authorization: req.headers.authorization || '', 'accept-language': req.headers['accept-language'] || '' }, body, query: { planId: url.searchParams.get('planId'), offset: url.searchParams.get('offset'), titleId: url.searchParams.get('titleId'), appId: url.searchParams.get('appId'), filter: url.searchParams.get('filter'), platform: url.searchParams.get('platform'), view: url.searchParams.get('view'), from: url.searchParams.get('from'), trophy: url.searchParams.get('trophy') }, remoteAddress: req.socket.remoteAddress, direct: !req.headers['x-forwarded-for'] });
+      // A cover goes out as plain pixels: the PS5 app has no image library.
+      if (Buffer.isBuffer(result?.binary)) {
+        // A TV app that can unpack pictures asks for them packed; older apps get plain pixels.
+        const picture = url.searchParams.get('packed') === 'qoi' ? packPicture(result.binary) : result.binary;
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': picture.length, 'Cache-Control': 'no-store', Connection: 'close' });
+        return res.end(picture);
+      }
+      return json(res, 200, { ok: true, protocol: COMPANION_PROTOCOL, ...result }, { 'Cache-Control': 'no-store' });
+    } catch (error) {
+      logger.info('Companionverzoek geweigerd', { pathname, ip: limiterKey, code: error.code });
+      return json(res, error.statusCode || 400, { ok: false, error: error.message, code: error.code }, { 'Cache-Control': 'no-store' });
+    }
+  }
+
   async function handleRequest(req, res) {
     const url = new URL(req.url, 'http://localhost');
     const pathname = url.pathname;
-    setSecurityHeaders(res, { legacyWindow: ['/donation.html', '/splash.html', '/system-view.html'].includes(pathname) });
-    if (!hostAllowed(req)) return json(res, 421, { ok: false, error: 'Host is niet toegestaan.' });
+    setSecurityHeaders(res, { legacyWindow: ['/donation.html', '/splash.html'].includes(pathname) });
+    // The PS5 companion app on the LAN: read-only status for the console's own address, direct only.
+    if (req.method === 'GET' && registry.companion && pathname === `${registry.companion.prefix}/lan-status` && !req.headers['x-forwarded-for']
+      && registry.companion.fromConsole(req.socket.remoteAddress)) {
+      if (!companionLimiter.consume(req.socket.remoteAddress)) return json(res, 429, { ok: false, error: L('Too many requests.', 'Te veel verzoeken.') }, { 'Cache-Control': 'no-store' });
+      return json(res, 200, { ok: true, protocol: COMPANION_PROTOCOL, ...(await registry.companion.consoleStatus()) }, { 'Cache-Control': 'no-store' });
+    }
+    // The app speaks plain HTTP to Chimera's LAN address. Behind a public HTTPS origin every other plain
+    // request is redirected, so the console's own direct requests are answered here: pairing and the
+    // action routes, which still check the token, the plan and the console address themselves.
+    if (registry.companion && pathname.startsWith(`${registry.companion.prefix}/`) && !req.headers['x-forwarded-for']
+      && registry.companion.fromConsole(req.socket.remoteAddress)) return companionRoute(req, res, url, pathname, req.socket.remoteAddress);
+    if (!hostAllowed(req)) return json(res, 421, { ok: false, error: L('Host is not allowed.', 'Host is niet toegestaan.') });
     const session = getSession(req);
     const configured = Boolean(settings.get('admin.passwordHash', ''));
     const readRequest = req.method === 'GET' || req.method === 'HEAD';
 
     if (readRequest && pathname === '/health/live') return json(res, 200, { status: 'live', version, build });
+    if (readRequest && pathname === '/api/android/latest') {
+      const apk = latestAndroidApk();
+      const match = apk ? apk.match(/^Chimera-Android-(\d+\.\d+\.\d+)\.apk$/) : null;
+      return json(res, 200, match
+        ? { available: true, version: match[1], file: apk, downloadPath: `/pork-cache/android/${encodeURIComponent(apk)}` }
+        : { available: false, version: null, file: null, downloadPath: null });
+    }
     if (readRequest && pathname === '/health/ready') {
       const readiness = readinessRoots();
-      const dataRootEntry = readiness.roots.find(item => item.path === paths.root) || {};
-      return json(res, configured ? 200 : 503, {
-        status: configured ? (readiness.ready ? 'ready' : 'attention') : 'setup-required',
-        database: true,
-        dataWritable: Boolean(dataRootEntry.writable),
+      const dataRootEntry = readiness.roots.find(item => item.policy === 'data-root');
+      const dataWritable = dataRootEntry?.writable === true;
+      let database = false;
+      try {
+        fs.accessSync(paths.database || paths.root, fs.constants.R_OK | fs.constants.W_OK);
+        database = true;
+      } catch (_) {}
+      // Storage paths, identities and capacity are only for signed-in sessions; probes get status.
+      const detailed = Boolean(getSession(req));
+      const stuck = stuckMs();
+      const ready = configured && readiness.ready && database && stuck < 5_000;
+      return json(res, ready ? 200 : 503, {
+        status: ready ? 'ready' : configured ? 'attention' : 'setup-required',
+        database,
+        // The longest the server did not answer anything recently, in milliseconds.
+        stuckMs: stuck,
+        dataWritable,
         build,
-        readiness,
+        readiness: detailed ? readiness : { ready: readiness.ready, counts: readiness.counts },
       });
+    }
+    // The PS5 app cannot follow this redirect; a line in the log says its address was not the console's.
+    if (publicOrigin && !requestIsSecure(req) && registry.companion && pathname.startsWith(`${registry.companion.prefix}/`)) {
+      logger.info('Companionverzoek doorverwezen: afzender is niet de gekozen console', { pathname, ip: requestIp(req) });
     }
     if (publicOrigin && !requestIsSecure(req)) return redirect(res, `${publicOrigin.origin}${pathname}${url.search}`, 308);
     if (readRequest && pathname === '/api/version') return json(res, 200, {
@@ -589,7 +895,7 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
         });
       } catch (error) {
         logger.warn('Publieke Payload Manager-catalogus kon niet worden opgebouwd', { error: error.message });
-        return json(res, error.statusCode || 503, { name: 'Chimera Verified Payloads', payloads: [], error: 'Catalogus tijdelijk niet beschikbaar.' }, {
+        return json(res, error.statusCode || 503, { name: 'Chimera Verified Payloads', payloads: [], error: L('Catalog temporarily unavailable.', 'Catalogus tijdelijk niet beschikbaar.') }, {
           'Access-Control-Allow-Origin': '*',
           'Cross-Origin-Resource-Policy': 'cross-origin',
         });
@@ -598,30 +904,30 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
     if (readRequest && pathname === '/payloads/chimera-beacon.elf') {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      return serveFile(req, res, path.join(appRoot, 'build', 'payloads', 'chimera-beacon.elf'), true) || json(res, 404, { error: 'Chimera Beacon is niet in deze build opgenomen.' });
+      return serveFile(req, res, path.join(appRoot, 'build', 'payloads', 'chimera-beacon.elf'), true) || json(res, 404, { error: L('Chimera Beacon is not included in this build.', 'Chimera Beacon is niet in deze build opgenomen.') });
     }
     if (readRequest && pathname.startsWith('/game-update-package/') && registry.gameUpdates) {
       const handoff = registry.gameUpdates.resolvePackageHandoff(pathname);
-      if (!handoff) return json(res, 404, { ok: false, error: 'Package-link ontbreekt of is verlopen.' }, { 'Cache-Control': 'no-store' });
+      if (!handoff) return json(res, 404, { ok: false, error: L('Package link is missing or has expired.', 'Package-link ontbreekt of is verlopen.') }, { 'Cache-Control': 'no-store' });
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Content-Disposition', `attachment; filename="${handoff.filename.replace(/["\r\n]/g, '_')}"`);
-      return serveFile(req, res, handoff.file, false) || json(res, 404, { ok: false, error: 'Packagebestand ontbreekt.' });
+      return serveFile(req, res, handoff.file, false) || json(res, 404, { ok: false, error: 'Package file is missing.' });
     }
     if (readRequest && pathname.startsWith('/ps4-package/') && registry.ps4PackageBackups) {
       const handoff = registry.ps4PackageBackups.resolvePackageHandoff(pathname);
-      if (!handoff) return json(res, 404, { ok: false, error: 'Package-link ontbreekt of is verlopen.' }, { 'Cache-Control': 'no-store' });
+      if (!handoff) return json(res, 404, { ok: false, error: L('Package link is missing or has expired.', 'Package-link ontbreekt of is verlopen.') }, { 'Cache-Control': 'no-store' });
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Content-Disposition', `attachment; filename="${handoff.filename.replace(/["\r\n]/g, '_')}"`);
       res.setHeader('X-Content-SHA256', handoff.sha256);
-      return serveFile(req, res, handoff.filePath, false) || json(res, 404, { ok: false, error: 'Packagebestand ontbreekt.' });
+      return serveFile(req, res, handoff.filePath, false) || json(res, 404, { ok: false, error: 'Package file is missing.' });
     }
     if (readRequest && pathname.startsWith('/ps5-native-package/') && registry.ps5NativePackages) {
       const handoff = registry.ps5NativePackages.resolvePackageHandoff(pathname);
-      if (!handoff) return json(res, 404, { ok: false, error: 'PS5 package-link ontbreekt of is verlopen.' }, { 'Cache-Control': 'no-store' });
+      if (!handoff) return json(res, 404, { ok: false, error: L('PS5 package link is missing or has expired.', 'PS5 package-link ontbreekt of is verlopen.') }, { 'Cache-Control': 'no-store' });
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Content-Disposition', `attachment; filename="${handoff.filename.replace(/["\r\n]/g, '_')}"`);
       res.setHeader('X-Content-SHA256', handoff.sha256);
-      return serveFile(req, res, handoff.filePath, false) || json(res, 404, { ok: false, error: 'PS5 packagebestand ontbreekt.' });
+      return serveFile(req, res, handoff.filePath, false) || json(res, 404, { ok: false, error: 'PS5 package file is missing.' });
     }
     if (readRequest && pathname === '/api/setup/status') return json(res, 200, configured && !session ? { configured: true, defaultLanguage: settings.get('language', 'en') } : publicStatus());
     if (readRequest && pathname === '/api/auth/status') return json(res, 200, { configured, authenticated: Boolean(session), username: session?.username || null, csrfToken: session?.csrf || null, expertMode: session?.expertMode === true, expertModeExpiresAt: session?.expertModeExpiresAt || null, totpRequired: totp.status().enabled });
@@ -639,10 +945,16 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
       }
     }
 
+    // PS5 control: the Claude session (token) and the Remote Play bridge (HMAC) have no browser session.
+    if (await ps5ControlRoutes.handle(req, res, pathname)) return;
+
+    // The PS5 companion app has no browser session; it uses a pairing token on these routes only.
+    if (registry.companion && pathname.startsWith(`${registry.companion.prefix}/`)) return companionRoute(req, res, url, pathname, requestIp(req));
+
     if (req.method === 'POST' && pathname === '/api/setup/test-ftp') {
       if (configured) return json(res, 409, { ok: false, error: 'Setup is al voltooid.' });
-      if (!originAllowed(req)) return json(res, 403, { ok: false, error: 'Ongeldige origin.' });
-      if (!setupAuthorized(req)) return json(res, 403, { ok: false, error: 'Geldig eenmalig bootstrap-token vereist.' });
+      if (!originAllowed(req)) return json(res, 403, { ok: false, error: L('Invalid origin.', 'Ongeldige origin.') });
+      if (!setupAuthorized(req)) return json(res, 403, { ok: false, error: 'A valid one-time bootstrap token is required.' });
       if (!setupLimiter.consume(requestIp(req))) return json(res, 429, { ok: false, error: 'Te veel pogingen.' });
       try {
         const body = await readJson(req, 32 * 1024);
@@ -654,19 +966,19 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
 
     if (req.method === 'POST' && pathname === '/api/setup') {
       if (configured) return json(res, 409, { ok: false, error: 'Setup is al voltooid.' });
-      if (!originAllowed(req)) return json(res, 403, { ok: false, error: 'Ongeldige origin.' });
-      if (!setupAuthorized(req)) return json(res, 403, { ok: false, error: 'Geldig eenmalig bootstrap-token vereist.' });
+      if (!originAllowed(req)) return json(res, 403, { ok: false, error: L('Invalid origin.', 'Ongeldige origin.') });
+      if (!setupAuthorized(req)) return json(res, 403, { ok: false, error: 'A valid one-time bootstrap token is required.' });
       if (!setupLimiter.consume(requestIp(req))) return json(res, 429, { ok: false, error: 'Te veel pogingen.' });
-      if (setupInProgress) return json(res, 409, { ok: false, error: 'Setup wordt al uitgevoerd.' });
+      if (setupInProgress) return json(res, 409, { ok: false, error: 'Setup is already running.' });
       setupInProgress = true;
       try {
         const body = await readJson(req, 64 * 1024);
         const username = String(body.username || '').trim();
-        if (!/^[\p{L}\p{N}_.-]{3,64}$/u.test(username)) throw new Error('Gebruikersnaam moet 3–64 geldige tekens bevatten.');
-        if (body.safetyConfirmed !== true) throw new Error('Bevestig eerst de backup- en veiligheidsinstellingen.');
+        if (!/^[\p{L}\p{N}_.-]{3,64}$/u.test(username)) throw new Error(L('Username must contain 3–64 valid characters.', 'Gebruikersnaam moet 3–64 geldige tekens bevatten.'));
+        if (body.safetyConfirmed !== true) throw new Error(L('Confirm the backup and safety settings first.', 'Bevestig eerst de backup- en veiligheidsinstellingen.'));
         const mounted = mountedRoots(paths.root);
         const requestedRoots = normalizeAllowedRoots(body.allowedRoots, paths.root);
-        if (requestedRoots.some(root => !mounted.includes(root))) throw new Error('Een toegestane root is niet als servervolume gekoppeld.');
+        if (requestedRoots.some(root => !mounted.includes(root))) throw new Error(L('An allowed root is not mounted as a server volume.', 'Een toegestane root is niet als servervolume gekoppeld.'));
         const passwordHash = await hashPassword(body.password);
         settings.set('admin.username', username);
         settings.set('admin.passwordHash', passwordHash);
@@ -694,39 +1006,48 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
             .catch(error => logger.warn('[FTP] Verbinden na eerste configuratie mislukt; automatische reconnect blijft actief', { error: error.message }));
         }
         return json(res, 201, { ok: true, csrfToken: created.session.csrf }, { 'Set-Cookie': sessionCookie(created.token) });
-      } catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message }); }
+      } catch (error) {
+        // A failed first-run attempt must not lock setup until the server restarts.
+        setupInProgress = false;
+        return json(res, error.statusCode || 400, { ok: false, error: error.message });
+      }
     }
 
     if (req.method === 'POST' && pathname === '/api/auth/login') {
-      if (!configured) return json(res, 409, { ok: false, error: 'Voltooi eerst de setup.' });
-      if (!originAllowed(req)) return json(res, 403, { ok: false, error: 'Ongeldige origin.' });
+      if (!configured) return json(res, 409, { ok: false, error: L('Complete the setup first.', 'Voltooi eerst de setup.') });
+      if (!originAllowed(req)) return json(res, 403, { ok: false, error: L('Invalid origin.', 'Ongeldige origin.') });
       const key = requestIp(req);
-      if (!loginLimiter.consume(key)) return json(res, 429, { ok: false, error: 'Te veel aanmeldpogingen. Probeer later opnieuw.' });
+      if (!loginLimiter.consume(key)) return json(res, 429, { ok: false, error: 'Too many sign-in attempts. Try again later.' });
       try {
         const body = await readJson(req, 32 * 1024);
         const username = String(body.username || '').trim();
+        const accountKey = username.toLowerCase();
+        if (!accountLoginLimiter.consume(accountKey)) return json(res, 429, { ok: false, error: 'Too many sign-in attempts. Try again later.' });
         const validUser = username === settings.get('admin.username', '');
         const validPassword = await verifyPassword(body.password, settings.get('admin.passwordHash', ''));
         if (!validUser || !validPassword) {
           logger.audit('login-failed', { username, ip: key });
-          return json(res, 401, { ok: false, error: 'Ongeldige gebruikersnaam of wachtwoord.' });
+          return json(res, 401, { ok: false, error: 'Invalid username or password.' });
         }
         if (!totp.verifyLoginCode(body.totpCode)) {
           logger.audit('login-totp-failed', { username, ip: key });
-          return json(res, 401, { ok: false, error: 'Tweestapsverificatiecode ongeldig.' });
+          return json(res, 401, { ok: false, error: 'Invalid two-factor code.' });
         }
         loginLimiter.clear(key);
-        const created = createSession(username, req);
-        logger.audit('login-succeeded', { username, sessionId: created.session.id });
-        return json(res, 200, { ok: true, csrfToken: created.session.csrf }, { 'Set-Cookie': sessionCookie(created.token) });
+        accountLoginLimiter.clear(accountKey);
+        const remember = body.remember === true || body.remember === 'on';
+        const created = createSession(username, req, { remember });
+        logger.audit('login-succeeded', { username, sessionId: created.session.id, remember });
+        return json(res, 200, { ok: true, csrfToken: created.session.csrf }, { 'Set-Cookie': sessionCookie(created.token, Math.floor((remember ? rememberTtlMs : sessionTtlMs) / 1000)) });
       } catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message }); }
     }
 
     if (req.method === 'POST' && pathname === '/api/auth/logout') {
-      if (!originAllowed(req) || !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: 'CSRF-controle mislukt.' });
+      if (!originAllowed(req) || !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: L('CSRF check failed.', 'CSRF-controle mislukt.') });
       const cookies = parseCookies(req.headers.cookie);
       const token = cookies.chimera_session || cookies.porkfolio_session;
-      if (token) sessions.delete(token);
+      if (token) { sessions.delete(token); remembered.forget(token); }
+      closeEndedSessionSockets();
       return json(res, 200, { ok: true }, { 'Set-Cookie': [sessionCookie('', 0), 'porkfolio_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'] });
     }
 
@@ -749,6 +1070,9 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
     }
     if (readRequest && pathname === '/build/icon.png') return serveFile(req, res, path.join(appRoot, 'build', 'icon.png'), true) || json(res, 404, { error: 'Not found' });
     if (readRequest && pathname === '/assets/chimera-crest.svg') return serveFile(req, res, path.join(appRoot, 'renderer', 'assets', 'chimera-crest.svg'), true) || json(res, 404, { error: 'Not found' });
+    if (readRequest && (pathname === '/assets/fonts/inter-latin.woff2' || pathname === '/assets/fonts/space-grotesk-latin.woff2')) {
+      return serveFile(req, res, path.join(appRoot, 'renderer', 'assets', 'fonts', path.basename(pathname)), true) || json(res, 404, { error: 'Not found' });
+    }
     if (readRequest && pathname === '/favicon.ico') return serveFile(req, res, path.join(appRoot, 'build', 'icon.png'), true) || json(res, 404, { error: 'Not found' });
 
     if (readRequest && pathname === '/') {
@@ -762,7 +1086,7 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
     if (pathname.startsWith(elfArsenalProxy.prefix) && elfArsenalProxy.handle(req, res, url, session)) return;
 
     if (!session) {
-      if (pathname.startsWith('/api/')) return json(res, 401, { ok: false, error: 'Authenticatie vereist.' });
+      if (pathname.startsWith('/api/')) return json(res, 401, { ok: false, error: L('Authentication required.', 'Authenticatie vereist.') });
       return redirect(res, '/server-login.html');
     }
 
@@ -782,40 +1106,49 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
     if (req.method === 'GET' && pathname === '/api/auth/sessions') {
       const current = parseCookies(req.headers.cookie).chimera_session || parseCookies(req.headers.cookie).porkfolio_session;
       return json(res, 200, {
-        sessions: [...sessions.entries()].map(([token, item]) => ({
+        sessions: [...[...sessions.entries()].map(([token, item]) => ({
           id: item.id, username: item.username, createdAt: item.createdAt, lastSeenAt: item.lastSeenAt,
-          expiresAt: item.expiresAt, ip: item.ip, userAgent: item.userAgent, current: token === current,
-        })).sort((a, b) => b.lastSeenAt - a.lastSeenAt),
+          expiresAt: item.expiresAt, ip: item.ip, userAgent: item.userAgent, current: token === current, remembered: item.remember === true,
+        })),
+        // Remembered devices that have not been used since the last restart can be revoked too.
+        ...remembered.list().filter(item => ![...sessions.values()].some(active => active.id === item.id)).map(item => ({
+          id: item.id, username: item.username, createdAt: item.createdAt, lastSeenAt: item.lastSeenAt,
+          expiresAt: item.expiresAt, ip: item.ip, userAgent: item.userAgent, current: false, remembered: true,
+        }))].sort((a, b) => b.lastSeenAt - a.lastSeenAt),
       });
     }
     if (req.method === 'POST' && pathname === '/api/auth/sessions/revoke') {
-      if (!originAllowed(req) || !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: 'CSRF-controle mislukt.' });
+      if (!originAllowed(req) || !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: L('CSRF check failed.', 'CSRF-controle mislukt.') });
       try {
         const body = await readJson(req, 8 * 1024);
         const id = String(body.id || '');
-        if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error('Ongeldige sessie-ID.');
+        if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error('Invalid session ID.');
         let removed = false;
         let removedCurrent = false;
         const currentToken = parseCookies(req.headers.cookie).chimera_session || parseCookies(req.headers.cookie).porkfolio_session;
         for (const [token, item] of sessions) if (item.id === id) {
           sessions.delete(token); removed = true; removedCurrent = token === currentToken; break;
         }
+        if (remembered.forgetId(id)) removed = true;
         logger.audit('session-revoked', { sessionId: id, removed, bySessionId: session.id });
+        closeEndedSessionSockets();
         const headers = removedCurrent ? { 'Set-Cookie': sessionCookie('', 0) } : {};
         return json(res, 200, { ok: true, removed, current: removedCurrent }, headers);
       } catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message }); }
     }
     if (req.method === 'POST' && pathname === '/api/auth/password') {
-      if (!originAllowed(req) || !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: 'CSRF-controle mislukt.' });
+      if (!originAllowed(req) || !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: L('CSRF check failed.', 'CSRF-controle mislukt.') });
       try {
         const body = await readJson(req, 32 * 1024);
-        if (!await verifyPassword(body.currentPassword, settings.get('admin.passwordHash', ''))) throw new Error('Huidig wachtwoord is onjuist.');
+        if (!await verifyPassword(body.currentPassword, settings.get('admin.passwordHash', ''))) throw new Error(L('Current password is incorrect.', 'Huidig wachtwoord is onjuist.'));
         const nextHash = await hashPassword(body.newPassword);
         settings.set('admin.passwordHash', nextHash);
         let revoked = 0;
         const currentToken = parseCookies(req.headers.cookie).chimera_session || parseCookies(req.headers.cookie).porkfolio_session;
         for (const [token] of sessions) if (token !== currentToken) { sessions.delete(token); revoked += 1; }
+        remembered.forgetAllExcept(currentToken);
         logger.audit('password-changed', { username: session.username, otherSessionsRevoked: revoked });
+        closeEndedSessionSockets();
         return json(res, 200, { ok: true, otherSessionsRevoked: revoked });
       } catch (error) {
         setupInProgress = false;
@@ -823,172 +1156,25 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
       }
     }
 
-    if (req.method === 'POST' && pathname === '/api/import/uploads') {
-      if (!originAllowed(req) || !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: 'CSRF-controle mislukt.' });
-      try {
-        const body = await readJson(req, 512 * 1024);
-        const result = importUploads.create({ owner: session.username, files: body.files });
-        logger.audit?.('import-upload-created', { username: session.username, sessionId: result.id, fileCount: result.fileCount, bytesExpected: result.bytesExpected });
-        return json(res, 201, { ok: true, result }, { 'Cache-Control': 'no-store' });
-      } catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message, code: error.code || 'UPLOAD_FAILED' }); }
-    }
-    if (req.method === 'GET' && pathname === '/api/import/uploads') {
-      return json(res, 200, { ok: true, result: importUploads.list(session.username) }, { 'Cache-Control': 'no-store' });
-    }
-    const importUploadRoute = pathname.match(/^\/api\/import\/uploads\/([0-9a-f-]{36})(?:\/files\/([0-9a-f-]{36}))?$/i);
-    if (importUploadRoute && req.method === 'GET' && !importUploadRoute[2]) {
-      try { return json(res, 200, { ok: true, result: importUploads.get(importUploadRoute[1], session.username) }, { 'Cache-Control': 'no-store' }); }
-      catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message, code: error.code || 'UPLOAD_FAILED' }); }
-    }
-    if (importUploadRoute && req.method === 'PUT' && importUploadRoute[2]) {
-      if (!originAllowed(req) || !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: 'CSRF-controle mislukt.' });
-      try {
-        const result = await importUploads.writeChunk({
-          id: importUploadRoute[1],
-          fileId: importUploadRoute[2],
-          owner: session.username,
-          offset: req.headers['upload-offset'],
-          length: req.headers['content-length'],
-          chunkSha256: req.headers['x-chunk-sha256'],
-          stream: req,
-        });
-        return json(res, 200, { ok: true, result }, { 'Cache-Control': 'no-store', 'Upload-Offset': String(result.files.find(file => file.id === importUploadRoute[2]).offset) });
-      } catch (error) {
-        const headers = { 'Cache-Control': 'no-store' };
-        if (Number.isSafeInteger(error.expectedOffset)) headers['Upload-Offset'] = String(error.expectedOffset);
-        return json(res, error.statusCode || 400, { ok: false, error: error.message, code: error.code || 'UPLOAD_FAILED' }, headers);
-      }
-    }
-    if (importUploadRoute && req.method === 'DELETE' && !importUploadRoute[2]) {
-      if (!originAllowed(req) || !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: 'CSRF-controle mislukt.' });
-      try {
-        const result = importUploads.cancel(importUploadRoute[1], session.username);
-        logger.audit?.('import-upload-cancelled', { username: session.username, sessionId: result.id });
-        return json(res, 200, { ok: true, result }, { 'Cache-Control': 'no-store' });
-      } catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message, code: error.code || 'UPLOAD_FAILED' }); }
-    }
-    if (req.method === 'GET' && pathname === '/api/media/imports') {
-      try {
-        const titleId = new URL(req.url, 'http://localhost').searchParams.get('titleId');
-        return json(res, 200, { ok: true, result: mediaImports.list(titleId || null) }, { 'Cache-Control': 'no-store' });
-      } catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message, code: error.code || 'MEDIA_IMPORT_FAILED' }); }
-    }
-    if (req.method === 'POST' && pathname === '/api/media/imports/finalize') {
-      if (!originAllowed(req) || !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: 'CSRF-controle mislukt.' });
-      try {
-        const body = await readJson(req, 32 * 1024);
-        const result = await mediaImports.finalizeFromUpload({ ...body, uploadStore: importUploads, owner: session.username });
-        logger.audit?.('media-import-finalized', { username: session.username, assetId: result.id, titleId: result.titleId, kind: result.kind, bytes: result.bytes, preferred: result.preferred });
-        return json(res, 201, { ok: true, result }, { 'Cache-Control': 'no-store' });
-      } catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message, code: error.code || 'MEDIA_IMPORT_FAILED' }); }
-    }
-    if (req.method === 'POST' && pathname === '/api/media/imports/preferred') {
-      if (!originAllowed(req) || !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: 'CSRF-controle mislukt.' });
-      try {
-        const body = await readJson(req, 16 * 1024);
-        const result = mediaImports.setPreferred(body);
-        logger.audit?.('media-cover-preferred', { username: session.username, titleId: result.titleId, assetId: result.preferredAssetId });
-        return json(res, 200, { ok: true, result }, { 'Cache-Control': 'no-store' });
-      } catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message, code: error.code || 'MEDIA_IMPORT_FAILED' }); }
-    }
-    if (req.method === 'POST' && pathname === '/api/import/jobs') {
-      if (!originAllowed(req) || !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: 'CSRF-controle mislukt.' });
-      try {
-        const body = await readJson(req, 32 * 1024);
-        const result = await importJobs.createFromUpload({ uploadSessionId: body.uploadSessionId, owner: session.username });
-        logger.audit?.('import-job-created', { username: session.username, jobId: result.id, uploadSessionId: result.uploadSessionId, state: result.state });
-        return json(res, 201, { ok: true, result }, { 'Cache-Control': 'no-store' });
-      } catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message, code: error.code || 'IMPORT_FAILED' }); }
-    }
-    if (req.method === 'GET' && pathname === '/api/import/jobs') return json(res, 200, { ok: true, result: importJobs.list(session.username) }, { 'Cache-Control': 'no-store' });
-    if (req.method === 'GET' && pathname === '/api/import/destinations') {
-      const result = managedImportRoots().map(item => {
-        let availableBytes = null;
-        try {
-          const stats = fs.statfsSync(path.resolve(String(item.path)));
-          availableBytes = Number(stats.bavail) * Number(stats.bsize);
-          if (!Number.isSafeInteger(availableBytes)) availableBytes = null;
-        } catch (_) { availableBytes = null; }
-        return { id: String(item.id), label: String(item.label || item.name || item.id), availableBytes };
-      });
-      return json(res, 200, { ok: true, result }, { 'Cache-Control': 'no-store' });
-    }
-    const importJobRoute = pathname.match(/^\/api\/import\/jobs\/([0-9a-f-]{36})(?:\/(validate|finalize))?$/i);
-    if (importJobRoute && req.method === 'GET' && !importJobRoute[2]) {
-      try { return json(res, 200, { ok: true, result: importJobs.get(importJobRoute[1], session.username) }, { 'Cache-Control': 'no-store' }); }
-      catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message, code: error.code || 'IMPORT_FAILED' }); }
-    }
-    if (importJobRoute && req.method === 'POST' && importJobRoute[2]) {
-      if (!originAllowed(req) || !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: 'CSRF-controle mislukt.' });
-      try {
-        const body = await readJson(req, 32 * 1024);
-        const result = importJobRoute[2] === 'validate'
-          ? importJobs.markReady(importJobRoute[1], session.username, body)
-          : await importJobs.finalize(importJobRoute[1], session.username, body);
-        logger.audit?.(`import-job-${importJobRoute[2]}`, { username: session.username, jobId: result.id, state: result.state, destination: result.destination });
-        return json(res, 200, { ok: true, result }, { 'Cache-Control': 'no-store' });
-      } catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message, code: error.code || 'IMPORT_FAILED' }); }
-    }
-    if (importJobRoute && req.method === 'DELETE' && !importJobRoute[2]) {
-      if (!originAllowed(req) || !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: 'CSRF-controle mislukt.' });
-      try {
-        const result = importJobs.cancel(importJobRoute[1], session.username);
-        logger.audit?.('import-job-cancelled', { username: session.username, jobId: result.id });
-        return json(res, 200, { ok: true, result }, { 'Cache-Control': 'no-store' });
-      } catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message, code: error.code || 'IMPORT_FAILED' }); }
-    }
-    if (req.method === 'GET' && pathname === '/api/import/archive/capabilities') {
-      return json(res, 200, { ok: true, result: archiveWorker.capabilities() }, { 'Cache-Control': 'no-store' });
-    }
-    const archiveJobRoute = pathname.match(/^\/api\/import\/jobs\/([0-9a-f-]{36})\/archives(?:\/(extract))?$/i);
-    if (archiveJobRoute && req.method === 'GET' && !archiveJobRoute[2]) {
-      try { return json(res, 200, { ok: true, result: await archiveWorker.inspectJob(archiveJobRoute[1], session.username) }, { 'Cache-Control': 'no-store' }); }
-      catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message, code: error.code || 'ARCHIVE_FAILED' }); }
-    }
-    if (archiveJobRoute && req.method === 'POST' && archiveJobRoute[2] === 'extract') {
-      if (!originAllowed(req) || !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: 'CSRF-controle mislukt.' });
-      try {
-        const body = await readJson(req, 16 * 1024);
-        const result = await archiveWorker.extract({ jobId: archiveJobRoute[1], owner: session.username, relativePath: body.relativePath });
-        logger.audit?.('import-archive-extracted', { username: session.username, jobId: result.jobId, archive: result.archive, entryCount: result.entryCount, originalRetained: result.originalRetained });
-        return json(res, 200, { ok: true, result }, { 'Cache-Control': 'no-store' });
-      } catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message, code: error.code || 'ARCHIVE_FAILED' }); }
-    }
-    const classificationRoute = pathname.match(/^\/api\/import\/jobs\/([0-9a-f-]{36})\/classification$/i);
-    if (classificationRoute && req.method === 'GET') {
-      try { return json(res, 200, { ok: true, result: importClassifier.get(classificationRoute[1], session.username) }, { 'Cache-Control': 'no-store' }); }
-      catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message, code: error.code || 'CLASSIFIER_FAILED' }); }
-    }
-    if (classificationRoute && req.method === 'POST') {
-      if (!originAllowed(req) || !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: 'CSRF-controle mislukt.' });
-      try {
-        const result = await importClassifier.classify(classificationRoute[1], session.username);
-        logger.audit?.('import-job-classified', { username: session.username, jobId: result.jobId, status: result.status, componentCount: result.components.length, issueCount: result.issues.length });
-        return json(res, 200, { ok: true, result }, { 'Cache-Control': 'no-store' });
-      } catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message, code: error.code || 'CLASSIFIER_FAILED' }); }
-    }
-    const manifestRoute = pathname.match(/^\/api\/import\/jobs\/([0-9a-f-]{36})\/manifest(?:\/(preview))?$/i);
-    if (manifestRoute && req.method === 'POST') {
-      if (!originAllowed(req) || !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: 'CSRF-controle mislukt.' });
-      try {
-        const body = await readJson(req, 16 * 1024);
-        const result = manifestRoute[2] === 'preview'
-          ? portableManifests.preview(manifestRoute[1], session.username, body)
-          : portableManifests.create(manifestRoute[1], session.username, body);
-        if (!manifestRoute[2]) logger.audit?.('import-manifest-created', { username: session.username, jobId: manifestRoute[1], schemaVersion: result.manifest.schemaVersion, sha256: result.sha256 });
-        return json(res, 200, { ok: true, result }, { 'Cache-Control': 'no-store' });
-      } catch (error) { return json(res, error.statusCode || 400, { ok: false, error: error.message, code: error.code || 'MANIFEST_FAILED' }); }
-    }
+    if (await handleImportRoute(req, res, pathname, session) !== false) return;
 
     if (req.method === 'POST' && pathname.startsWith('/api/commands/')) {
-      if (!originAllowed(req)) return json(res, 403, { ok: false, error: 'Ongeldige origin.' }, { 'Cache-Control': 'no-store' });
+      if (!originAllowed(req)) return json(res, 403, { ok: false, error: L('Invalid origin.', 'Ongeldige origin.') }, { 'Cache-Control': 'no-store' });
       const command = decodeURIComponent(pathname.slice('/api/commands/'.length));
-      if (registry.isMutating(command) && !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: 'CSRF-controle mislukt.' }, { 'Cache-Control': 'no-store' });
+      if (registry.isMutating(command) && !csrfAllowed(req, session)) return json(res, 403, { ok: false, error: L('CSRF check failed.', 'CSRF-controle mislukt.'), code: 'CSRF_TOKEN_MISMATCH', preDispatch: true }, { 'Cache-Control': 'no-store' });
       try {
         const body = await readJson(req, registry.requestBodyLimit(command));
         const args = decodeIpcValue(Array.isArray(body.args) ? body.args : []);
-        const input = args.length > 1 ? args : args[0];
-        const result = await registry.invoke(command, input, { session, requestIp: requestIp(req) });
+        const staged = resolveStagedCommandUpload(command, args.length > 1 ? args : args[0], session.username);
+        let result;
+        try {
+          result = await registry.invoke(command, staged.input, { session, requestIp: requestIp(req) });
+          if (command === 'session:expert-mode') persistRememberedExpert(sessionToken(req), session, true);
+        } finally {
+          if (staged.uploadSessionId) {
+            try { importUploads.cancel(staged.uploadSessionId, session.username); } catch (cleanupError) { logger.warn('Staged command upload cleanup failed', { command, error: cleanupError.message }); }
+          }
+        }
         return json(res, 200, { ok: true, result }, { 'Cache-Control': 'no-store' });
       } catch (error) {
         const code = commandErrorCode(error);
@@ -1011,16 +1197,41 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
       let cache = false;
       if (pathname.startsWith('/build/')) { filePath = safeStaticPath(path.join(appRoot, 'build'), pathname.slice('/build/'.length)); cache = true; }
       else if (pathname.startsWith('/src/')) filePath = safeStaticPath(path.join(appRoot, 'src'), pathname.slice('/src/'.length));
-      else if (pathname.startsWith('/pork-cache/')) { filePath = safeStaticPath(paths.cache, pathname.slice('/pork-cache/'.length)); cache = true; }
+      else if (pathname.startsWith('/pork-cache/')) {
+        // Console-sourced files share Chimera's origin: only media renders inline; anything else
+        // (HTML, scripts, SVG, payloads) is an inert attachment, so it can never act as a page.
+        let cached = safeStaticPath(paths.cache, pathname.slice('/pork-cache/'.length));
+        if (!cached) return json(res, 404, { ok: false, error: 'Not found.' });
+        // ?w= asks for a small copy for the library grid; the original stays the fallback.
+        const thumbnailWidth = Number(url.searchParams.get('w') || 0);
+        let thumbnail = false;
+        if (cached && THUMBNAIL_WIDTHS.includes(thumbnailWidth)) {
+          try { cached = await artworkThumbnails.thumbnailFor(cached, thumbnailWidth); thumbnail = true; }
+          catch { /* the original is served below */ }
+        }
+        const inline = CACHE_INLINE_MEDIA.has(path.extname(cached || '').toLowerCase());
+        if (serveFile(req, res, cached, false, {
+          contentType: inline ? undefined : 'application/octet-stream',
+          cacheControl: thumbnail && url.searchParams.has('v') ? 'private, max-age=604800' : 'private, max-age=3600',
+          headers: {
+            'Content-Security-Policy': "sandbox; default-src 'none'",
+            'X-Content-Type-Options': 'nosniff',
+            ...(inline ? {} : { 'Content-Disposition': `attachment; filename="${path.basename(cached).replace(/[^A-Za-z0-9._-]/g, '_')}"` }),
+          },
+        })) return;
+        return json(res, 404, { ok: false, error: 'Not found.' });
+      }
       else filePath = safeStaticPath(path.join(appRoot, 'renderer'), pathname);
-      // Renderer and source assets are not content-hashed. Revalidate them on
-      // every navigation so a health-gated deployment cannot leave a browser
-      // running an old JS bundle against a newer server API.
-      if (path.extname(pathname || '') === '.html') return serveRendererHtml(req, res, filePath);
-      if (serveFile(req, res, filePath, cache)) return;
+      // Renderer and source assets are not content-hashed. Plain URLs revalidate on every navigation
+      // so a health-gated deployment cannot leave a browser running an old JS bundle against a newer
+      // server API. A URL carrying this build's version (?b=) cannot outlive the build, so it is cached.
+      const immutable = Boolean(assetVersion) && url.searchParams.get('b') === assetVersion && /\.(?:js|css)$/.test(pathname || '');
+      if (path.extname(pathname || '').toLowerCase() === '.html') {
+        if (serveRendererHtml(req, res, filePath)) return;
+      } else if (serveFile(req, res, filePath, cache, immutable ? { cacheControl: 'public, max-age=31536000, immutable' } : {})) return;
     }
 
-    return json(res, 404, { ok: false, error: 'Niet gevonden.' });
+    return json(res, 404, { ok: false, error: L('Not found.', 'Niet gevonden.') });
   }
 
   const server = http.createServer((req, res) => {
@@ -1033,14 +1244,22 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
 
   const wss = new WebSocket.WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   server.on('upgrade', (req, socket, head) => {
-    const url = new URL(req.url, 'http://localhost');
-    const session = getSession(req);
-    if (url.pathname !== '/ws' || !hostAllowed(req) || !originAllowed(req) || !session) return socket.destroy();
-    wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
+    try {
+      const url = new URL(req.url, 'http://localhost');
+      if (url.pathname !== '/ws' || !hostAllowed(req) || !originAllowed(req)) return socket.destroy();
+      const session = getSession(req);
+      if (!session) return socket.destroy();
+      wss.handleUpgrade(req, socket, head, ws => { ws.chimeraSessionId = session.id; wss.emit('connection', ws, req); });
+    } catch {
+      socket.destroy();
+      logger.warn('websocket_upgrade_failed');
+    }
   });
   wss.on('connection', ws => {
     sockets.add(ws);
     transportMetrics.wsConnections += 1;
+    ws.chimeraAlive = true;
+    ws.on('pong', () => { ws.chimeraAlive = true; });
     const disconnected = () => {
       sockets.delete(ws);
       if (!disconnectedSockets.has(ws)) {
@@ -1052,28 +1271,50 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
     ws.on('error', disconnected);
   });
 
+  // 2026-11-20 live: a reverse proxy closes a quiet WebSocket after its read timeout (90 s in Nginx Proxy
+  // Manager). Every reconnect made each open view reload everything, which froze the browser for seconds.
+  // A ping well inside that window keeps the socket open; a client that missed the previous ping is gone.
+  const heartbeatTimer = setInterval(() => {
+    for (const ws of sockets) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      if (ws.chimeraAlive === false) { try { ws.terminate(); } catch (_) {} continue; }
+      ws.chimeraAlive = false;
+      try { ws.ping(); } catch (_) { try { ws.terminate(); } catch (_) {} }
+    }
+  }, WS_HEARTBEAT_MS);
+  heartbeatTimer.unref();
+
   const cleanupTimer = setInterval(() => {
     const now = Date.now();
     for (const [token, session] of sessions) if (session.expiresAt <= now) sessions.delete(token);
+    closeEndedSessionSockets();
     payloadManagerProxy.cleanup();
     elfArsenalProxy.cleanup();
-    importUploads.expire();
+    try { importUploads.expire(); } catch { logger.warn('upload_cleanup_failed'); }
   }, 60 * 1000);
   cleanupTimer.unref();
 
+  // Progress events (channels ending in "progress") are sent at most every 250 ms per channel and
+  // job/file, latest wins; a final event (percent 100 or done) goes out at once. A 50 GB hash used to
+  // send about 12,500 messages to every socket for 100 visible steps.
+  function sendBroadcast(channel, args) {
+    const message = JSON.stringify({ channel, args });
+    const outcome = broadcastToSockets(sockets, message);
+    if (outcome.closed) {
+      transportMetrics.slowClientsClosed += outcome.closed;
+      logger.warn('Trage WebSocket-client afgesloten', { count: outcome.closed, channel });
+    }
+  }
+  const progressCoalescer = createProgressCoalescer({ send: sendBroadcast });
   return {
     server,
     broadcast(channel, ...args) {
-      const message = JSON.stringify({ channel, args });
-      const outcome = broadcastToSockets(sockets, message);
-      if (outcome.closed) {
-        transportMetrics.slowClientsClosed += outcome.closed;
-        logger.warn('Trage WebSocket-client afgesloten', { count: outcome.closed, channel });
-      }
+      if (progressCoalescer.offer(channel, args)) return;
+      sendBroadcast(channel, args);
     },
     listen(port = 6967, host = '0.0.0.0') {
       if (!isLoopbackHost(host) && (!publicOrigin || !trustProxy || !secureCookies)) {
-        return Promise.reject(new Error('Niet-loopback serverbinding vereist CHIMERA_PUBLIC_ORIGIN=https://…, CHIMERA_TRUST_PROXY=1 en veilige cookies.'));
+        return Promise.reject(new Error(L('A non-loopback server binding requires CHIMERA_PUBLIC_ORIGIN=https://…, CHIMERA_TRUST_PROXY=1 and secure cookies.', 'Niet-loopback serverbinding vereist CHIMERA_PUBLIC_ORIGIN=https://…, CHIMERA_TRUST_PROXY=1 en veilige cookies.')));
       }
       return new Promise((resolve, reject) => {
         server.once('error', reject);
@@ -1082,10 +1323,18 @@ function createAppServer({ appRoot, paths, settings, secrets, registry, logger, 
     },
     close() {
       clearInterval(cleanupTimer);
+      clearInterval(loopWindow);
+      loopDelay.disable();
+      clearInterval(heartbeatTimer);
+      const httpClosed = new Promise((resolve, reject) => server.close(error => {
+        if (error && error.code !== 'ERR_SERVER_NOT_RUNNING') reject(error);
+        else resolve();
+      }));
       for (const ws of sockets) ws.terminate();
-      return new Promise(resolve => wss.close(() => server.close(resolve)));
+      const wsClosed = new Promise(resolve => wss.close(resolve));
+      return Promise.all([httpClosed, wsClosed]).finally(() => remembered.close());
     },
   };
 }
 
-module.exports = { MAX_WS_BUFFERED_BYTES, broadcastToSockets, commandErrorCode, createAppServer, createRateLimiter, isLoopbackAddress, isLoopbackHost, parseCookies, readJson };
+module.exports = { MAX_WS_BUFFERED_BYTES, json, broadcastToSockets, commandErrorCode, createAppServer, createRateLimiter, isLoopbackAddress, isLoopbackHost, parseCookies, readJson };

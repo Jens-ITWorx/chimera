@@ -12,37 +12,51 @@
     "start": "electron .",
     "start:server": "node server.js",
     "test:server": "node --test --test-concurrency=1 test/server/*.test.js",
-    "verify": "npm test && npm run test:server",
+    "test:browser": "playwright test",
+    "test:container": "node scripts/ci/smoke-container.mjs",
+    "verify": "npm run test:checks && npm run test:server",
+    "validate:profile": "node scripts/ci/run-validation-profile.mjs",
     "build": "electron-builder",
     "check:ids": "node scripts/check-ids.js && node scripts/check-ids2.js",
     "check:syntax": "node scripts/check-syntax.js",
+    "build:shim": "node scripts/build-web-shim.js",
+    "build:css": "node scripts/build-css.js",
     "check:performance": "node scripts/check-performance-budgets.js && node scripts/check-v3-query-performance.js",
+    "check:user-flow-performance": "node scripts/benchmark-user-flows.mjs --sizes=1000,12000 --profiles=desktop,mobile --check",
     "rehearse:migrations": "node --test test/server/ch-1002-migration-rehearsal.test.js",
     "check:i18n": "node scripts/check-i18n.js",
     "check:docs": "node scripts/check-docs.js",
     "check:deployment": "node scripts/check-deployment.js",
-    "test": "npm run check:ids && npm run check:syntax && npm run check:performance && npm run check:i18n && node test/navigation.test.js && node test/platform-capabilities.test.js && node test/y2jb-generator.test.js && node test/bdjb-generator.test.js && node test/system-state-client.test.js && npm --prefix src/xavatarElectronModule test && npm --prefix src/ufs2ElectronModule test",
-    "autonomy:check": "node scripts/autonomous/check-bundle.mjs",
-    "autonomy:status": "node scripts/autonomous/queue-status.mjs",
-    "autonomy:next": "node scripts/autonomous/next-task.mjs",
-    "autonomy:checkpoint": "node scripts/autonomous/create-checkpoint.mjs"
+    "test:checks": "npm run check:ids && npm run check:syntax && npm run check:performance && npm run check:i18n && npm run check:docs && node test/navigation.test.js && node test/platform-capabilities.test.js && node test/y2jb-generator.test.js && node test/bdjb-generator.test.js && node test/system-state-client.test.js && npm --prefix src/xavatarElectronModule test && npm --prefix src/ufs2ElectronModule test",
+    "test": "npm run test:checks && node --test --test-concurrency=1 test/server/ps5-uds-trophy-unlock-service.test.js test/server/ps5-native-trophy-catalog-service.test.js test/server/update-unraid-contract.test.js test/server/container-health-contract.test.js test/server/deployment-alignment.test.js test/server/ch-0906-trophy-ui.test.js test/server/ch-0910-live-trophy-catalog.test.js test/server/ch-1301-clean-ps5-fpkg-builder.test.js test/server/ch-1302-ps5-fpkg-readiness.test.js test/server/ps5-community-capability-profile.test.js",
+    "fpkg:compare": "node scripts/compare-ps5-pkg-evidence.js",
+    "build:modal": "node scripts/build-modal.js",
+    "test:changed": "node scripts/test-changed.js",
+    "payloads:fetch": "bash scripts/fetch-payloads.sh",
+    "payloads:check": "bash scripts/fetch-payloads.sh --check"
   },
   "dependencies": {
-    "basic-ftp": "^5.0.5",
+    "acorn": "8.19.0",
+    "basic-ftp": "6.2.6",
     "electron-log": "5.4.4",
     "electron-store": "^8.2.0",
     "ffmpeg-static": "^5.3.0",
     "form-data": "^4.0.0",
+    "jpeg-js": "0.4.4",
     "jszip": "^3.10.1",
     "node-fetch": "^2.7.0",
     "psn-api": "2.18.0",
     "qrcode": "^1.5.4",
     "sql.js": "1.14.1",
-    "ws": "8.21.1"
+    "ws": "8.23.0"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.14.0",
+    "@playwright/test": "1.65.1",
+    "csso": "5.0.5",
     "electron": "^43.1.1",
-    "electron-builder": "^26.15.3"
+    "electron-builder": "^26.15.3",
+    "terser": "5.51.2"
   },
   "build": {
     "appId": "be.nuklearrabbit.chimera",
@@ -75,7 +89,15 @@
       "!*.env.*",
       "!scripts/**",
       "!**/test/**",
-      "!**/tests/**"
+      "!**/tests/**",
+      "!docs/**",
+      "!artifacts/**",
+      "!tasks/**",
+      "!.tmp-*/**",
+      "!.autonomy-runtime/**",
+      "!chimera.zip",
+      "!src/ufs2ElectronApp/**",
+      "!*.md"
     ],
     "win": {
       "target": "nsis"
@@ -88,7 +110,7 @@
     }
   },
   "overrides": {
-    "fast-uri": "3.1.6",
+    "fast-uri": "3.1.9",
     "@xmldom/xmldom": "0.8.15",
     "js-yaml": "4.3.2"
   },

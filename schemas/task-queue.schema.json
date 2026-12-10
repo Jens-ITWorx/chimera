@@ -22,6 +22,13 @@
     "prepared_at": {
       "type": "string"
     },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "roadmap": {
+      "type": "object"
+    },
     "status_values": {
       "type": "array",
       "items": {
@@ -42,6 +49,9 @@
     }
   },
   "$defs": {
+    "status": {
+      "enum": ["pending", "in_progress", "done", "blocked_external", "skipped"]
+    },
     "task": {
       "type": "object",
       "additionalProperties": false,
@@ -155,6 +165,42 @@
         },
         "notes": {
           "type": "string"
+        },
+        "roadmap": {
+          "type": "object"
+        },
+        "started_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "completed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "status_history": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["at", "from", "to", "note"],
+            "properties": {
+              "at": { "type": "string", "format": "date-time" },
+              "from": { "$ref": "#/$defs/status" },
+              "to": { "$ref": "#/$defs/status" },
+              "note": { "type": "string" },
+              "tests": { "type": "string" }
+            }
+          }
+        },
+        "audit_origin": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["audit_id", "source_sha", "source_task_id"],
+          "properties": {
+            "audit_id": { "type": "string", "minLength": 1 },
+            "source_sha": { "type": "string", "pattern": "^[a-f0-9]{40}$" },
+            "source_task_id": { "type": "string", "pattern": "^CH-[0-9]{4}$" }
+          }
         }
       }
     }

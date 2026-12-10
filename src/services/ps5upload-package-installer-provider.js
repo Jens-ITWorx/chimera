@@ -1,9 +1,14 @@
 'use strict';
+const { L } = require('../core/localized-message');
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const nodeFetch = require('node-fetch');
+const { hashFile } = require('../hashing');
+const { digestOnce } = require('./file-digest-memory');
+const { validatePs5FihFile } = require('./ps5-fih-validator');
+const { assessPackageFirmware } = require('./ps5-package-firmware');
 const { IDENTITY: P15_SHELLUI_DIAGNOSTIC_IDENTITY, BASE_REVISION: P15_SHELLUI_DIAGNOSTIC_BASE_REVISION, SCHEMA: P15_SHELLUI_DIAGNOSTIC_SCHEMA, normalizeShellUiLaunchObservation } = require('./ps5-shellui-launch-observation');
 const { IDENTITY: P15_SHELLUI_TRANSITION_DIAGNOSTIC_IDENTITY, BASE_REVISION: P15_SHELLUI_TRANSITION_DIAGNOSTIC_BASE_REVISION, SCHEMA: P15_SHELLUI_TRANSITION_DIAGNOSTIC_SCHEMA, normalizeShellUiTransitionObservation } = require('./ps5-shellui-transition-observation');
 const { classifyPs5FpkgSyslogEvidence } = require('./ps5-fpkg-content-auth-trace');
@@ -15,7 +20,7 @@ const PINNED_PS5_PACKAGE_INSTALLER = Object.freeze({
   revision: 'ec0e5c4e95520f2dc26c226a909dc5a95e385f41',
   protocol: 'ps5upload-pkg-http-v2',
   artifacts: Object.freeze({
-    payloadSha256: '33665dd87ede0dd020522222e9240405bac5036157132ba5fa92624378f94c7c',
+    payloadSha256: '7e2546683b204edf6e0a57141f4ed1f709381a2aa9331f997eeece3d4186b22e',
     engineLinuxX64Sha256: 'd4055f43a57b36d1d2dec3e70ec03f73c9c47bc311d2b2f87145509ed53c8ba5',
     engineLinuxArm64Sha256: 'ba5c04dea979168f0d0c341569fcd9adbe46d857e9c2f0fe6ad3a8c80343e325',
     dpiSha256: '643947b41516eea2c6b74fc24d40e465f918c9601a10fe09bb1c1b38ecc47419',
@@ -69,15 +74,8 @@ function normalizeHost(value) {
   if (!host || host.length > 253 || !/^[A-Za-z0-9.-]+$/.test(host) || host.startsWith('.') || host.endsWith('.')) throw failure('Configureer een geldig PS5-hostadres.', 'PS5_PKG_CONSOLE_HOST');
   return host;
 }
-function sha256File(filePath) {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash('sha256');
-    const stream = fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 });
-    stream.on('data', chunk => hash.update(chunk));
-    stream.once('error', reject);
-    stream.once('end', () => resolve(hash.digest('hex')));
-  });
-}
+// The import already read the whole package; an unchanged file reuses that digest instead of a second full read.
+function sha256File(filePath, onProgress) { return digestOnce(filePath, candidate => hashFile(candidate, onProgress)); }
 function containsPath(root, candidate) {
   const relative = path.relative(root, candidate);
   return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
@@ -168,10 +166,12 @@ function classifyCurrentSyslog(currentWindow, titleId) {
 function runtimeProcessMarkers(value) {
   const processes = Array.isArray(value?.processes) ? value.processes : [];
   const normalized = processes.map(process => `${String(process?.name || '')} ${String(process?.comm || '')}`.toLowerCase());
+  const kstuff = processes.filter((process, index) => /(^|\s|\/)kstuff(?:\.elf)?(?:\s|$)/.test(normalized[index]));
   return {
-    complete: value?.truncated !== true,
+    complete: Array.isArray(value?.processes) && value.truncated !== true,
     count: processes.length,
-    kstuffActive: normalized.some(name => /(^|\s|\/)kstuff(?:\.elf)?(?:\s|$)/.test(name)),
+    kstuffActive: kstuff.length === 1 && Number.isSafeInteger(kstuff[0].pid) && kstuff[0].pid > 0,
+    kstuffCount: kstuff.length,
     etaHenActive: normalized.some(name => name.includes('etahen')),
   };
 }
@@ -199,7 +199,8 @@ function boundedProcessInventory(value) {
   })).filter(process => process.pid !== null);
 }
 
-function createPs5UploadPackageInstallerProvider({ engineOrigin, consoleHost, packageRoot, getEtaHenConfig = null, getRuntimeIdentity = null, dpiV2Installer = null, ensureDpi = null, restorePayload = null, launchDiagnostic = null, fetch = nodeFetch, timeoutMs = 15_000 } = {}) {
+function createPs5UploadPackageInstallerProvider({ engineOrigin, consoleHost, packageRoot, allowedPackageRoots = () => [], firmwareProvider = () => null, installStrategy = 'ps5upload-appinst-v1', getRegistrationEvidence = null, getEtaHenConfig = null, getRuntimeIdentity = null, dpiV2Installer = null, ensureDpi = null, restorePayload = null, launchDiagnostic = null, fetch = nodeFetch, timeoutMs = 15_000 } = {}) {
+  if (!['ps5upload-appinst-v1', 'etahen-dpi-v2-url'].includes(installStrategy)) throw failure(L('Unknown package installer strategy.', 'Onbekende package-installatieroute.'), 'PS5_PKG_PROVIDER_INPUT');
   const origin = normalizeOrigin(engineOrigin);
   const host = normalizeHost(consoleHost);
   const rootInput = String(packageRoot || '').trim();
@@ -331,6 +332,11 @@ function createPs5UploadPackageInstallerProvider({ engineOrigin, consoleHost, pa
     }
   }
 
+  function selectedRuntimeConfig() {
+    return installStrategy === 'etahen-dpi-v2-url' ? inspectEtaHenRuntime()
+      : { required: false, verified: false, ready: true, ps5Debug: null, dpi: false, dpiV2: false, reason: 'standalone-provider' };
+  }
+
   async function inspectConsoleReadiness() {
     try {
       const statusResult = await request(`/api/ps5/status?addr=${encodeURIComponent(`${host}:9114`)}`);
@@ -340,11 +346,12 @@ function createPs5UploadPackageInstallerProvider({ engineOrigin, consoleHost, pa
       const markers = runtimeProcessMarkers(processResult);
       const capabilities = {
         debugPackageRuntime: ucredElevated && markers.kstuffActive,
-        fpkgEnableActive: ucredElevated && markers.kstuffActive && markers.etaHenActive,
+        // Legacy capability name: these are trial prerequisites, not proof of PPR activation.
+        fpkgEnableActive: ucredElevated && markers.complete && markers.kstuffActive,
         kernelPatchReady: ucredElevated && markers.kstuffActive,
         packageInstallerReady: readiness.ready === true && ucredElevated,
       };
-      const ready = readiness.ready === true && ucredElevated && markers.complete && markers.kstuffActive && markers.etaHenActive;
+      const ready = readiness.ready === true && ucredElevated && markers.complete && markers.kstuffActive;
       const rawInstanceId = String(statusResult.instance_id ?? '').trim();
       const instanceId = /^[0-9]{1,32}$/.test(rawInstanceId) ? rawInstanceId : null;
       const startedAtUnix = Number.isSafeInteger(statusResult.started_at_unix) && statusResult.started_at_unix > 0
@@ -352,7 +359,7 @@ function createPs5UploadPackageInstallerProvider({ engineOrigin, consoleHost, pa
       const startupReason = Number.isSafeInteger(statusResult.startup_reason) && statusResult.startup_reason >= 0
         ? statusResult.startup_reason : null;
       return {
-        reachable: true, ready, ucredElevated, capabilities,
+        reachable: true, ready, ucredElevated, capabilities, patchActivationVerified: false,
         runtimeVersion: String(statusResult.version || ''), kernel: String(statusResult.ps5_kernel || ''),
         instanceId, startedAtUnix, startupReason, processMarkers: markers,
         reason: ready ? null : (!ucredElevated ? 'ucred-not-elevated' : (String(readiness.detail || '') || 'console-busy')),
@@ -417,14 +424,33 @@ function createPs5UploadPackageInstallerProvider({ engineOrigin, consoleHost, pa
     });
   }
 
-  async function inspectComponent(component) {
+  function inspectFirmware(filePath) {
+    // Read digest-checked CNT metadata, never a filename or catalogue override.
+    const inspection = validatePs5FihFile(filePath);
+    if (!inspection.structurallyValid || inspection.metadata?.status !== 'consistent') throw failure(L(
+      'Package firmware metadata could not be verified. Check the package before installing.',
+      'De firmwaremetadata van het pakket kon niet worden geverifieerd. Controleer het pakket vóór installatie.'), 'PS5_PKG_FIRMWARE_UNPROVEN');
+    const firmware = assessPackageFirmware(inspection.metadata.firmware, firmwareProvider());
+    if (firmware.status === 'requires-backport') throw failure(L(
+      `This package requires PS5 firmware ${firmware.minimumFirmware}; the selected console is ${firmware.currentFirmware}. A verified backport for this exact version is required. Converting to .pkg does not apply a backport.`,
+      `Dit pakket vereist PS5-firmware ${firmware.minimumFirmware}; de geselecteerde console heeft ${firmware.currentFirmware}. Een geverifieerde backport voor deze exacte versie is vereist. Omzetten naar .pkg past geen backport toe.`), 'PS5_PKG_FIRMWARE_TOO_NEW', firmware);
+    if (['invalid', 'target-unknown'].includes(firmware.status)) throw failure(L(
+      'Package firmware requirements cannot be compared with the selected console. Check the package metadata and console firmware first.',
+      'De firmwarevereisten van het pakket kunnen niet met de geselecteerde console worden vergeleken. Controleer eerst de pakketmetadata en consolefirmware.'), 'PS5_PKG_FIRMWARE_UNPROVEN', firmware);
+    return firmware;
+  }
+
+  async function inspectComponent(component, onProgress) {
     const packageType = componentPackageType(component);
     const requested = String(component?.metadata?.absolutePath || '');
     if (path.extname(requested).toLowerCase() !== '.pkg') throw failure('Alleen echte .pkg-bestanden worden door de PS5 FPKG-installer aanvaard.', 'PS5_PKG_EXTENSION');
     let filePath;
     try { filePath = fs.realpathSync(requested); }
-    catch (_) { throw failure('Het geregistreerde PS5 .pkg-bestand bestaat niet.', 'PS5_PKG_ARTIFACT'); }
-    if (!containsPath(root, filePath)) throw failure('Het PS5 .pkg-bestand ligt buiten de beheerde packagekluis.', 'PS5_PKG_PATH');
+    catch (_) { throw failure(L('The .pkg file for this game is no longer there. Make the .pkg again.', 'Het geregistreerde PS5 .pkg-bestand bestaat niet.'), 'PS5_PKG_ARTIFACT'); }
+    const roots = [root, ...allowedPackageRoots().flatMap(candidate => {
+      try { return path.isAbsolute(candidate) ? [fs.realpathSync(candidate)] : []; } catch (_) { return []; }
+    })];
+    if (!roots.some(candidate => containsPath(candidate, filePath))) throw failure('Het PS5 .pkg-bestand ligt buiten de beheerde packagekluis.', 'PS5_PKG_PATH');
     const stat = fs.statSync(filePath);
     if (!stat.isFile() || stat.size <= FIH_MAGIC.length) throw failure('Het PS5 .pkg-artifact is geen geldig bestand.', 'PS5_PKG_ARTIFACT');
     const descriptor = fs.openSync(filePath, 'r'); const magic = Buffer.alloc(FIH_MAGIC.length);
@@ -433,33 +459,42 @@ function createPs5UploadPackageInstallerProvider({ engineOrigin, consoleHost, pa
     if (stat.size !== Number(component.size)) throw failure('De grootte van het PS5 .pkg-bestand wijkt af van het geregistreerde manifest.', 'PS5_PKG_SIZE', { expected: Number(component.size), actual: stat.size });
     const expectedHash = String(component.sha256 || '').toLowerCase();
     if (!/^[a-f0-9]{64}$/.test(expectedHash)) throw failure('Het PS5 .pkg-manifest mist een geldige SHA-256.', 'PS5_PKG_MANIFEST_HASH');
-    const actualHash = await sha256File(filePath);
+    inspectFirmware(filePath);
+    const actualHash = await sha256File(filePath, progress => onProgress?.({ phase: 'hash', bytesRead: progress.bytesRead, totalBytes: progress.total }));
     if (actualHash !== expectedHash) throw failure('De SHA-256 van het PS5 .pkg-bestand wijkt af van het geregistreerde manifest.', 'PS5_FPKG_ARTIFACT_HASH_DRIFT', { expected: expectedHash, actual: actualHash });
+    // Hashing can take minutes. Re-evaluate the current target before any dispatch.
+    const firmware = inspectFirmware(filePath);
     const contentId = String(component.contentId || component.metadata?.contentId?.value || '').trim();
     const titleId = String(component.metadata?.titleId?.value || '').trim().toUpperCase();
     if (!/^[A-Z]{4}\d{5}$/.test(titleId) || !contentId || contentId.length > 64 || !contentId.includes(titleId)) throw failure('Het PS5 .pkg-manifest mist consistente title/content-identiteit.', 'PS5_PKG_IDENTITY');
-    return { filePath, size: stat.size, sha256: actualHash, packageType, contentId, titleId, componentId: String(component.componentId || component.id || component.type) };
+    return { filePath, size: stat.size, sha256: actualHash, packageType, contentId, titleId, firmware, componentId: String(component.componentId || component.id || component.type) };
   }
 
-  async function preflight({ components = [] } = {}) {
+  async function preflight({ components = [], onProgress } = {}) {
+    onProgress?.({ phase: 'engine' });
     const engine = await probe();
     const artifacts = [];
-    for (const component of components) artifacts.push(await inspectComponent(component));
-    const runtime = await inspectEtaHenRuntime();
-    let dpiV2 = { required: runtime.dpiV2 === true, available: false, reason: runtime.dpiV2 === true ? 'adapter-unavailable' : 'disabled' };
-    if (runtime.dpiV2 === true && dpiV2Installer && typeof dpiV2Installer.probe === 'function') dpiV2 = { required: true, ...(await dpiV2Installer.probe()) };
-    if (runtime.dpiV2 === true) return {
-      ready: artifacts.length > 0 && dpiV2.available === true, engine, artifacts, runtime, dpiV2,
+    for (const [index, component] of components.entries()) {
+      onProgress?.({ phase: 'hash', componentIndex: index + 1, componentCount: components.length, bytesRead: 0, totalBytes: Number(component.size) });
+      artifacts.push(await inspectComponent(component, progress => onProgress?.({ ...progress, componentIndex: index + 1, componentCount: components.length })));
+    }
+    const runtime = await selectedRuntimeConfig();
+    const directDpi = installStrategy === 'etahen-dpi-v2-url';
+    let dpiV2 = { required: directDpi, available: false, reason: directDpi ? 'adapter-unavailable' : 'not-selected' };
+    onProgress?.({ phase: 'service' });
+    if (directDpi && dpiV2Installer && typeof dpiV2Installer.probe === 'function') dpiV2 = { required: true, ...(await dpiV2Installer.probe()) };
+    if (directDpi) return {
+      ready: runtime.dpiV2 === true && artifacts.length > 0 && dpiV2.available === true, engine, artifacts, runtime, dpiV2,
       console: { host, managementPort: 9114, reachable: null, ready: null, reason: 'not-required-for-etahen-dpi-v2' },
       installStrategy: 'etahen-dpi-v2-url', installed: false, postScanRequired: true,
     };
     let consoleState = { reachable: false, ready: false, reason: 'engine-unavailable' };
     if (engine.available) consoleState = await inspectConsoleReadiness();
-    return { ready: engine.available && artifacts.length > 0 && consoleState.reachable && consoleState.ready && (!dpiV2.required || dpiV2.available === true), engine, artifacts, runtime, dpiV2, console: { host, managementPort: 9114, ...consoleState }, installed: false, postScanRequired: true };
+    return { ready: engine.available && artifacts.length > 0 && consoleState.reachable && consoleState.ready, engine, artifacts, runtime, dpiV2, installStrategy, console: { host, managementPort: 9114, ...consoleState }, installed: false, postScanRequired: true };
   }
 
   async function preflightInstall(input = {}) {
-    rejectUnexpectedInput(input, ['components']);
+    rejectUnexpectedInput(input, ['components', 'onProgress']);
     const legacy = await preflight(input);
     if (legacy.installStrategy === 'etahen-dpi-v2-url') {
       const capabilities = {
@@ -482,6 +517,7 @@ function createPs5UploadPackageInstallerProvider({ engineOrigin, consoleHost, pa
       kernelPatchReady: false,
       packageInstallerReady: false,
     };
+    input.onProgress?.({ phase: 'identity' });
     const identity = await runtimeIdentity(legacy.engine, legacy.console);
     capabilities.runtimeIdentityReady = identity.mutationAllowed === true;
     const ready = legacy.ready === true && Object.values(capabilities).every(Boolean);
@@ -492,7 +528,9 @@ function createPs5UploadPackageInstallerProvider({ engineOrigin, consoleHost, pa
     if (!dpiV2Installer || typeof dpiV2Installer.probe !== 'function' || typeof dpiV2Installer.install !== 'function') throw failure('etaHEN DPI v2 is ingeschakeld, maar de gecontroleerde streamingadapter ontbreekt.', 'ETAHEN_DPI_V2_ADAPTER');
     const identity = await dpiV2Installer.probe();
     if (identity.available !== true) throw failure('etaHEN DPI v2 kon niet als de verwachte service worden geverifieerd.', 'ETAHEN_DPI_V2_IDENTITY', identity);
-    const result = await dpiV2Installer.install({ filePath: artifact.filePath, size: artifact.size, sha256: artifact.sha256 });
+    inspectFirmware(artifact.filePath);
+    const result = await dpiV2Installer.install({ filePath: artifact.filePath, size: artifact.size, sha256: artifact.sha256,
+      beforeSubmit: () => inspectFirmware(artifact.filePath) });
     if (result?.accepted !== true) throw failure('etaHEN DPI v2 bevestigde de installatiestart niet.', 'ETAHEN_DPI_V2_RESPONSE', result || null);
     return {
       sessionId: `dpi-v2-${crypto.randomUUID()}`, componentId: artifact.componentId, titleId: artifact.titleId,
@@ -504,10 +542,12 @@ function createPs5UploadPackageInstallerProvider({ engineOrigin, consoleHost, pa
   }
 
   async function runDpiFallback(artifact, expectedStagedPath, primaryEvidence = null) {
+    inspectFirmware(artifact.filePath);
     if (typeof ensureDpi !== 'function' || typeof restorePayload !== 'function') throw failure('De gecontroleerde DPI-fallback is niet aan de payloadlevenscyclus gekoppeld.', 'PS5_PKG_DPI_UNAVAILABLE', { primary: primaryEvidence });
     let dpiResult; let dpiError = null; let restoreResult = null; let restoreError = null;
     try {
       await ensureDpi();
+      inspectFirmware(artifact.filePath);
       dpiResult = await request('/api/pkg/dpi-install', { method: 'POST', timeout: 900_000, body: { ps5_addr: `${host}:9114`, local_ps5_path: expectedStagedPath } });
     } catch (error) { dpiError = error; }
     try { restoreResult = await restorePayload(); } catch (error) { restoreError = error; }
@@ -529,30 +569,42 @@ function createPs5UploadPackageInstallerProvider({ engineOrigin, consoleHost, pa
     };
   }
 
-  async function fallback({ component, stagedPath, primaryEvidence = null } = {}) {
+  function stagingPath(artifact, operationId) {
+    if (operationId == null) return `/user/data/ps5upload/pkg_library/${artifact.contentId}.pkg`;
+    if (typeof operationId !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(operationId)) throw failure(L('Invalid package operation identity.', 'Ongeldige pakketopdrachtidentiteit.'), 'PS5_PKG_STAGING_IDENTITY');
+    return `/user/data/ps5upload/pkg_library/${operationId}/${artifact.contentId}.pkg`;
+  }
+
+  async function fallback({ component, stagedPath, operationId, primaryEvidence = null } = {}) {
     const artifact = await inspectComponent(component);
-    const expectedStagedPath = `/user/data/ps5upload/pkg_library/${artifact.contentId}.pkg`;
+    const expectedStagedPath = stagingPath(artifact, operationId);
     if (String(stagedPath || '') !== expectedStagedPath) throw failure('Het PS5 .pkg-bestand moet op het vaste, contentgebonden stagingpad staan.', 'PS5_PKG_STAGING_PATH', { expected: expectedStagedPath });
     const engine = await probe();
     if (!engine.available) throw failure(`PS5 .pkg-installatie geblokkeerd: de vastgepinde PS5Upload-engine ${PINNED_PS5_PACKAGE_INSTALLER.version} is niet actief.`, 'PS5_PKG_ENGINE_VERSION', { expected: PINNED_PS5_PACKAGE_INSTALLER.version, actual: engine.actualVersion, reason: engine.reason });
     const consoleState = await inspectConsoleReadiness();
     assertMutationRuntimeIdentity(await runtimeIdentity(engine, consoleState));
-    const runtime = await inspectEtaHenRuntime();
-    if (runtime.dpiV2 === true) return runEtaHenDpiV2(artifact);
+    const runtime = await selectedRuntimeConfig();
+    if (installStrategy === 'etahen-dpi-v2-url') return runEtaHenDpiV2(artifact);
     return runDpiFallback(artifact, expectedStagedPath, primaryEvidence);
   }
 
-  async function start({ component, stagedPath } = {}) {
+  async function start({ component, stagedPath, operationId, expectedStrategy } = {}) {
     const artifact = await inspectComponent(component);
-    const runtime = await inspectEtaHenRuntime();
-    if (runtime.dpiV2 === true) return runEtaHenDpiV2(artifact);
-    const expectedStagedPath = `/user/data/ps5upload/pkg_library/${artifact.contentId}.pkg`;
+    const runtime = await selectedRuntimeConfig();
+    const strategy = installStrategy;
+    if (expectedStrategy && expectedStrategy !== strategy) throw failure(L('The approved installer route changed; create a fresh plan.', 'De goedgekeurde installatieroute is gewijzigd; maak een nieuw plan.'), 'PS5_PKG_PROVIDER_CHANGED');
+    if (strategy === 'etahen-dpi-v2-url') {
+      if (runtime.dpiV2 !== true) throw failure(L('The selected etaHEN DPI v2 route is disabled.', 'De geselecteerde etaHEN DPI v2-route is uitgeschakeld.'), 'ETAHEN_DPI_V2_UNAVAILABLE');
+      return runEtaHenDpiV2(artifact);
+    }
+    const expectedStagedPath = stagingPath(artifact, operationId);
     if (String(stagedPath || '') !== expectedStagedPath) throw failure('Het PS5 .pkg-bestand moet op het vaste, contentgebonden stagingpad staan.', 'PS5_PKG_STAGING_PATH', { expected: expectedStagedPath });
     const engine = await probe();
     if (!engine.available) throw failure(`PS5 .pkg-installatie geblokkeerd: de vastgepinde PS5Upload-engine ${PINNED_PS5_PACKAGE_INSTALLER.version} is niet actief.`, 'PS5_PKG_ENGINE_VERSION', { expected: PINNED_PS5_PACKAGE_INSTALLER.version, actual: engine.actualVersion, reason: engine.reason });
     const readiness = await inspectConsoleReadiness();
     if (!readiness.ready) throw failure('De PS5 is nog niet gereed voor een nieuwe .pkg-installatie.', 'PS5_PKG_CONSOLE_NOT_READY', readiness);
     assertMutationRuntimeIdentity(await runtimeIdentity(engine, readiness));
+    inspectFirmware(artifact.filePath);
     let result; let primaryError = null;
     try {
       result = await request('/api/pkg/install/start', { method: 'POST', timeout: 120_000, body: {
@@ -564,8 +616,6 @@ function createPs5UploadPackageInstallerProvider({ engineOrigin, consoleHost, pa
         package_fingerprint: null, delete_staging: false, serve_only: false,
       } });
     } catch (error) { primaryError = error; }
-    const primaryRejected = primaryError || (Number(result?.err_code || 0) >>> 0) !== 0;
-    if (primaryRejected && typeof ensureDpi === 'function' && typeof restorePayload === 'function') return runDpiFallback(artifact, expectedStagedPath, primaryError?.details || result || null);
     if (primaryError) throw primaryError;
     const sessionId = safeSessionId(result.session_id);
     const errCode = Number(result.err_code || 0) >>> 0;
@@ -578,20 +628,25 @@ function createPs5UploadPackageInstallerProvider({ engineOrigin, consoleHost, pa
     const reportedPhase = ['queued', 'download', 'install', 'done', 'error'].includes(result.phase) ? result.phase : 'error';
     const appInstError = Number(result.appinst_err || 0) >>> 0;
     const shellUiError = Number(result.shellui_err || 0) >>> 0;
-    const sonyError = appInstError || shellUiError;
-    const phase = sonyError ? 'error' : reportedPhase;
+    // The pinned helper keeps per-tier diagnostics after a successful fallback.
+    // bgft.c:1240-1242,1315-1329 (ec0e5c4e). Only job phase/main code is terminal.
+    const primaryError = Number(result.err_code || 0) >>> 0;
+    const phase = primaryError ? 'error' : reportedPhase;
+    const appInstTerminal = phase === 'error' && primaryError !== 0 && primaryError === appInstError;
+    const shellUiTerminal = phase === 'error' && primaryError !== 0 && primaryError === shellUiError;
+    const sonyError = appInstTerminal || shellUiTerminal ? primaryError : 0;
     const acceptedUnverified = result.accepted_unverified === true;
     const stalled = result.stalled === true;
     const launchable = result.launchable === true ? true : (result.launchable === false ? false : null);
     const providerVerified = phase === 'done' && Number(result.err_code || 0) === 0 && !acceptedUnverified && !stalled && launchable === true;
-    const errCode = sonyError || (Number(result.err_code || 0) >>> 0);
-    const terminalReason = appInstError ? 'sony-appinst-rejected' : (shellUiError ? 'shellui-rpc-failed' : null);
+    const errCode = primaryError;
+    const terminalReason = appInstTerminal ? 'sony-appinst-rejected' : (shellUiTerminal ? 'shellui-rpc-failed' : null);
     const errorHex = sonyError ? `0x${sonyError.toString(16).toUpperCase().padStart(8, '0')}` : '';
-    const errMessage = appInstError ? `Sony AppInst rejected the package (${errorHex}).` : (shellUiError ? `ShellUI package RPC failed (${errorHex}).` : String(result.err_message || ''));
+    const errMessage = sonyError ? (appInstTerminal ? `Sony AppInst rejected the package (${errorHex}).` : `ShellUI package RPC failed (${errorHex}).`) : String(result.err_message || (phase === 'error' ? L('Package installation failed.', 'De pakketinstallatie is mislukt.') : ''));
     return {
       sessionId: id, phase, reportedPhase,
       downloaded: Math.max(0, Number(result.downloaded || 0)), total: Math.max(0, Number(result.total || 0)), installedBytes: Math.max(0, Number(result.installed_bytes || 0)),
-      errCode, errMessage, detail: String(result.detail || ''), cancelled: result.cancelled === true, stalled, acceptedUnverified,
+      errCode, primaryError, errMessage, detail: String(result.detail || ''), cancelled: result.cancelled === true, stalled, acceptedUnverified,
       mayNotLaunch: result.may_not_launch === true, launchable, providerVerified, installed: false, postScanRequired: true,
       terminalReason,
       route: String(result.via || result.register_path || ''), registerPath: String(result.register_path || ''),
@@ -631,7 +686,7 @@ function createPs5UploadPackageInstallerProvider({ engineOrigin, consoleHost, pa
     const foregroundGames = foregroundGameProcesses(processes);
     const capabilities = {
       debugPackageRuntime: statusResult.ucred_elevated === true && markers.kstuffActive,
-      fpkgEnableActive: statusResult.ucred_elevated === true && markers.kstuffActive && markers.etaHenActive,
+      fpkgEnableActive: statusResult.ucred_elevated === true && markers.complete && markers.kstuffActive,
       kernelPatchReady: statusResult.ucred_elevated === true && markers.kstuffActive,
       packageInstallerReady: readiness.ready === true && statusResult.ucred_elevated === true,
       launchServiceReady: engine.available === true,
@@ -649,7 +704,7 @@ function createPs5UploadPackageInstallerProvider({ engineOrigin, consoleHost, pa
       instanceId: /^[0-9]{1,32}$/.test(String(statusResult.instance_id ?? '')) ? String(statusResult.instance_id) : null,
       launchAcknowledgementSemantics: engine.launchAcknowledgementSemantics,
       upstreamInternalLaunchRetryPossible: engine.upstreamInternalLaunchRetryPossible === true,
-      identity, capabilities, processMarkers: markers, foregroundGameProcesses: foregroundGames,
+      identity, capabilities, processMarkers: markers, patchActivationVerified: false, foregroundGameProcesses: foregroundGames,
     };
     const runtimeFingerprint = crypto.createHash('sha256').update(JSON.stringify(runtime)).digest('hex');
     const logWatermark = createLogWatermark(syslog.text);
@@ -694,10 +749,16 @@ function createPs5UploadPackageInstallerProvider({ engineOrigin, consoleHost, pa
   }
 
   async function registerIfRequired(input = {}) {
-    rejectUnexpectedInput(input, ['titleId', 'installedObserved']);
+    rejectUnexpectedInput(input, ['titleId', 'contentId', 'installedObserved']);
     const titleId = safeTitleId(input.titleId);
-    if (input.installedObserved !== true) throw failure('Registration mag niet worden afgeleid zonder onafhankelijke installatiescan.', 'PS5_FPKG_LAUNCH_UNVERIFIED');
-    return { required: false, registered: true, titleId, basis: 'independent-post-scan' };
+    const contentId = String(input.contentId || '');
+    if (input.installedObserved !== true || !/^[A-Z]{2}\d{4}-PPSA\d{5}_\d{2}-[A-Z0-9]{16}$/.test(contentId) || contentId.slice(7, 16) !== titleId)
+      throw failure(L('An exact installed title and content ID are required for registration observation.', 'Een exact geïnstalleerde titel en content-ID zijn vereist voor de registratiecontrole.'), 'PS5_FPKG_LAUNCH_UNVERIFIED');
+    if (typeof getRegistrationEvidence !== 'function') throw failure(L('The read-only Sony registration observer is unavailable.', 'De alleen-lezen Sony-registratiecontrole is niet beschikbaar.'), 'PS5_FPKG_REGISTRATION_OBSERVER_UNAVAILABLE');
+    const evidence = await getRegistrationEvidence({ titleId, contentId });
+    return { ...bounded(evidence), required: false, titleId, contentId,
+      registered: evidence?.readOnly === true && evidence.registered === true && evidence.titleId === titleId
+        && evidence.contentId === contentId && evidence.basis === 'shadowmount-appdb-appinst' };
   }
 
   async function launch(input = {}) {

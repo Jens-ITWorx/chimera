@@ -1,4 +1,5 @@
 'use strict';
+const { L } = require('../core/localized-message');
 
 const crypto = require('crypto');
 const fs = require('fs');
@@ -27,11 +28,11 @@ function uploadError(message, statusCode = 400, code = 'UPLOAD_INVALID', extra =
 function sanitizeRelativePath(value) {
   const raw = String(value || '');
   if (!raw || raw.length > 1024 || /[\0\r\n]/.test(raw) || /^[A-Za-z]:/.test(raw) || /^[\\/]/.test(raw)) {
-    throw uploadError('Ongeldig relatief uploadpad.');
+    throw uploadError(L('Invalid relative upload path.', 'Ongeldig relatief uploadpad.'));
   }
   const segments = raw.replace(/\\/g, '/').split('/');
   if (segments.some(segment => !segment || segment === '.' || segment === '..' || segment.length > 255 || /[ .]$/.test(segment) || WINDOWS_RESERVED.test(segment))) {
-    throw uploadError('Ongeldig relatief uploadpad.');
+    throw uploadError(L('Invalid relative upload path.', 'Ongeldig relatief uploadpad.'));
   }
   return segments.join('/');
 }
@@ -46,7 +47,8 @@ function createImportUploadService({ root, limits = {}, now = () => Date.now(), 
   const uploadRoot = path.resolve(String(root || ''));
   const policy = Object.freeze({ ...DEFAULT_LIMITS, ...limits });
   const sessions = new Map();
-  const activeWrites = new Set();
+  const activeWrites = new Map();
+  const pendingCleanup = new Set();
   fs.mkdirSync(uploadRoot, { recursive: true, mode: 0o750 });
 
   const sessionDir = id => path.join(uploadRoot, id);
@@ -56,8 +58,13 @@ function createImportUploadService({ root, limits = {}, now = () => Date.now(), 
   function persist(session) {
     const target = journalPath(session.id);
     const temporary = `${target}.tmp-${crypto.randomUUID()}`;
-    fs.writeFileSync(temporary, JSON.stringify(session), { mode: 0o600 });
-    fs.renameSync(temporary, target);
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(session), { mode: 0o600 });
+      fs.renameSync(temporary, target);
+    } catch (error) {
+      try { fs.rmSync(temporary, { force: true }); } catch (cleanupError) { error.cleanupError = cleanupError; }
+      throw error;
+    }
   }
 
   function validStoredSession(value, expectedId) {
@@ -67,7 +74,7 @@ function createImportUploadService({ root, limits = {}, now = () => Date.now(), 
   }
 
   function load(id) {
-    if (!SESSION_ID.test(String(id || ''))) throw uploadError('Uploadsessie niet gevonden.', 404, 'UPLOAD_NOT_FOUND');
+    if (!SESSION_ID.test(String(id || ''))) throw uploadError(L('Upload session not found.', 'Uploadsessie niet gevonden.'), 404, 'UPLOAD_NOT_FOUND');
     if (sessions.has(id)) return sessions.get(id);
     try {
       const parsed = JSON.parse(fs.readFileSync(journalPath(id), 'utf8'));
@@ -75,18 +82,28 @@ function createImportUploadService({ root, limits = {}, now = () => Date.now(), 
       sessions.set(id, parsed);
       return parsed;
     } catch (_) {
-      throw uploadError('Uploadsessie niet gevonden.', 404, 'UPLOAD_NOT_FOUND');
+      throw uploadError(L('Upload session not found.', 'Uploadsessie niet gevonden.'), 404, 'UPLOAD_NOT_FOUND');
     }
   }
 
   for (const entry of fs.readdirSync(uploadRoot, { withFileTypes: true }).slice(0, 10000)) {
     if (!entry.isDirectory() || !SESSION_ID.test(entry.name)) continue;
-    try { load(entry.name); } catch (_) {}
+    try {
+      const session = load(entry.name);
+      if (!ACTIVE_STATES.has(session.state) && session.files.some(file => fs.existsSync(filePath(session.id, file.id)))) {
+        pendingCleanup.add(session.id);
+      }
+    } catch (_) {}
   }
 
-  function assertOwner(session, owner) {
-    if (session.owner !== String(owner || '')) throw uploadError('Uploadsessie niet gevonden.', 404, 'UPLOAD_NOT_FOUND');
-    if (session.expiresAt <= now() && ACTIVE_STATES.has(session.state)) expireOne(session);
+  function ownedSession(id, owner) {
+    const session = load(id);
+    if (session.owner !== String(owner || '')) throw uploadError(L('Upload session not found.', 'Uploadsessie niet gevonden.'), 404, 'UPLOAD_NOT_FOUND');
+    expireIfIdle(session);
+    return session;
+  }
+
+  function assertActive(session) {
     if (!ACTIVE_STATES.has(session.state)) throw uploadError(`Uploadsessie is ${session.state}.`, 409, 'UPLOAD_INACTIVE');
   }
 
@@ -112,13 +129,15 @@ function createImportUploadService({ root, limits = {}, now = () => Date.now(), 
   }
 
   function reservedBytes(filter = () => true) {
-    return [...sessions.values()].filter(session => ACTIVE_STATES.has(session.state) && filter(session)).reduce((sum, session) => sum + session.bytesExpected, 0);
+    return [...sessions.values()]
+      .filter(session => (ACTIVE_STATES.has(session.state) || pendingCleanup.has(session.id)) && filter(session))
+      .reduce((sum, session) => sum + session.bytesExpected, 0);
   }
 
   function create({ owner, files }) {
     const normalizedOwner = String(owner || '');
-    if (!normalizedOwner) throw uploadError('Een geauthenticeerde eigenaar is vereist.', 401, 'UPLOAD_AUTH');
-    if (!Array.isArray(files) || !files.length || files.length > policy.maxFiles) throw uploadError('Het aantal uploadbestanden valt buiten de quota.', 413, 'UPLOAD_QUOTA');
+    if (!normalizedOwner) throw uploadError(L('An authenticated owner is required.', 'Een geauthenticeerde eigenaar is vereist.'), 401, 'UPLOAD_AUTH');
+    if (!Array.isArray(files) || !files.length || files.length > policy.maxFiles) throw uploadError(L('The number of upload files is outside the quota.', 'Het aantal uploadbestanden valt buiten de quota.'), 413, 'UPLOAD_QUOTA');
     const seen = new Set();
     const normalizedFiles = files.map(input => {
       const relativePath = sanitizeRelativePath(input && input.relativePath);
@@ -127,7 +146,7 @@ function createImportUploadService({ root, limits = {}, now = () => Date.now(), 
       seen.add(collisionKey);
       const size = boundedInteger(input && input.size, 'Bestandsgrootte', policy.maxFileBytes);
       const sha256 = input && input.sha256 ? String(input.sha256).toLowerCase() : null;
-      if (sha256 && !SHA256.test(sha256)) throw uploadError('Ongeldige SHA-256 voor uploadbestand.');
+      if (sha256 && !SHA256.test(sha256)) throw uploadError(L('Invalid SHA-256 for upload file.', 'Ongeldige SHA-256 voor uploadbestand.'));
       return { id: crypto.randomUUID(), relativePath, size, offset: 0, sha256 };
     });
     const bytesExpected = normalizedFiles.reduce((sum, file) => sum + file.size, 0);
@@ -157,10 +176,7 @@ function createImportUploadService({ root, limits = {}, now = () => Date.now(), 
   }
 
   function get(id, owner) {
-    const session = load(id);
-    if (session.owner !== String(owner || '')) throw uploadError('Uploadsessie niet gevonden.', 404, 'UPLOAD_NOT_FOUND');
-    if (session.expiresAt <= now() && ACTIVE_STATES.has(session.state)) expireOne(session);
-    return publicSession(session);
+    return publicSession(ownedSession(id, owner));
   }
 
   function list(owner) {
@@ -168,9 +184,9 @@ function createImportUploadService({ root, limits = {}, now = () => Date.now(), 
   }
 
   function openUploaded(id, owner) {
-    const session = load(id);
-    assertOwner(session, owner);
-    if (session.state !== 'uploaded') throw uploadError('Uploadsessie is nog niet volledig.', 409, 'UPLOAD_INCOMPLETE');
+    const session = ownedSession(id, owner);
+    assertActive(session);
+    if (session.state !== 'uploaded') throw uploadError(L('Upload session is not complete yet.', 'Uploadsessie is nog niet volledig.'), 409, 'UPLOAD_INCOMPLETE');
     return {
       id: session.id,
       files: session.files.map(file => ({ ...file, path: filePath(session.id, file.id) })),
@@ -184,86 +200,122 @@ function createImportUploadService({ root, limits = {}, now = () => Date.now(), 
   }
 
   async function writeChunk({ id, fileId, owner, offset, length, chunkSha256, stream }) {
-    const session = load(id);
-    assertOwner(session, owner);
+    const session = ownedSession(id, owner);
+    assertActive(session);
+    if (session.expiresAt <= now()) throw inactiveWriteError();
     const file = session.files.find(item => item.id === fileId);
-    if (!file) throw uploadError('Uploadbestand niet gevonden.', 404, 'UPLOAD_NOT_FOUND');
+    if (!file) throw uploadError(L('Upload file not found.', 'Uploadbestand niet gevonden.'), 404, 'UPLOAD_NOT_FOUND');
     const parsedOffset = boundedInteger(offset, 'Upload-offset', file.size);
     const parsedLength = boundedInteger(length, 'Chunkgrootte', policy.maxChunkBytes);
     if (!parsedLength || parsedOffset !== file.offset || parsedOffset + parsedLength > file.size) {
-      throw uploadError('Upload-offset of chunkgrootte komt niet overeen.', 409, 'UPLOAD_OFFSET', { expectedOffset: file.offset });
+      throw uploadError(L('Upload offset or chunk size does not match.', 'Upload-offset of chunkgrootte komt niet overeen.'), 409, 'UPLOAD_OFFSET', { expectedOffset: file.offset });
     }
     const expectedChunkHash = String(chunkSha256 || '').toLowerCase();
-    if (!SHA256.test(expectedChunkHash)) throw uploadError('Een geldige X-Chunk-SHA256-header is vereist.', 400, 'UPLOAD_HASH_REQUIRED');
-    const writeKey = `${id}:${fileId}`;
-    if (activeWrites.has(writeKey)) throw uploadError('Dit bestand ontvangt al een chunk.', 409, 'UPLOAD_BUSY', { expectedOffset: file.offset });
-    activeWrites.add(writeKey);
+    if (!SHA256.test(expectedChunkHash)) throw uploadError(L('A valid X-Chunk-SHA256 header is required.', 'Een geldige X-Chunk-SHA256-header is vereist.'), 400, 'UPLOAD_HASH_REQUIRED');
+    const writers = activeWrites.get(id) ?? new Set();
+    if (writers.has(fileId)) throw uploadError(L('This file is already receiving a chunk.', 'Dit bestand ontvangt al een chunk.'), 409, 'UPLOAD_BUSY', { expectedOffset: file.offset });
+    writers.add(fileId);
+    activeWrites.set(id, writers);
     const target = filePath(id, fileId);
-    fs.truncateSync(target, file.offset);
-    let received = 0;
-    const digest = crypto.createHash('sha256');
-    const guard = new Transform({
-      transform(chunk, _encoding, callback) {
-        received += chunk.length;
-        if (received > parsedLength) return callback(uploadError('Chunk is groter dan aangekondigd.', 413, 'UPLOAD_QUOTA'));
-        digest.update(chunk);
-        callback(null, chunk);
-      },
-    });
+    let truncated = false;
+    let failure;
     try {
-      await pipeline(stream, guard, fs.createWriteStream(target, { flags: 'r+', start: file.offset, mode: 0o600 }));
+      if (fs.statSync(target).size < parsedOffset) {
+        throw uploadError(L('Staged upload data is incomplete.', 'De gestagede uploadgegevens zijn onvolledig.'), 409, 'UPLOAD_INCOMPLETE');
+      }
+      fs.truncateSync(target, parsedOffset);
+      truncated = true;
+      let received = 0;
+      const digest = crypto.createHash('sha256');
+      const guard = new Transform({
+        transform(chunk, _encoding, callback) {
+          received += chunk.length;
+          if (received > parsedLength) return callback(uploadError(L('Chunk is larger than announced.', 'Chunk is groter dan aangekondigd.'), 413, 'UPLOAD_QUOTA'));
+          digest.update(chunk);
+          callback(null, chunk);
+        },
+      });
+      await pipeline(stream, guard, fs.createWriteStream(target, { flags: 'r+', start: parsedOffset, mode: 0o600, flush: true }));
       if (received !== parsedLength) throw uploadError('Chunk is korter dan aangekondigd.', 400, 'UPLOAD_LENGTH');
-      if (digest.digest('hex') !== expectedChunkHash) throw uploadError('Chunk-hash komt niet overeen.', 422, 'UPLOAD_HASH');
-      const nextOffset = file.offset + received;
-      if (nextOffset === file.size && file.sha256 && await hashStoredFile(target) !== file.sha256) throw uploadError('Bestandshash komt niet overeen.', 422, 'UPLOAD_FILE_HASH');
+      if (digest.digest('hex') !== expectedChunkHash) throw uploadError(L('Chunk hash does not match.', 'Chunk-hash komt niet overeen.'), 422, 'UPLOAD_HASH');
+      const nextOffset = parsedOffset + received;
+      if (nextOffset === file.size && file.sha256 && await hashStoredFile(target) !== file.sha256) throw uploadError(L('File hash does not match.', 'Bestandshash komt niet overeen.'), 422, 'UPLOAD_FILE_HASH');
+      const updatedAt = now();
+      if (session.expiresAt <= updatedAt || !ACTIVE_STATES.has(session.state)
+        || activeWrites.get(id) !== writers || !writers.has(fileId) || file.offset !== parsedOffset) {
+        throw inactiveWriteError();
+      }
+      const files = session.files.map(item => item === file ? { ...file, offset: nextOffset } : item);
+      const state = files.every(item => item.offset === item.size) ? 'uploaded' : 'uploading';
+      persist({ ...session, files, state, updatedAt });
       file.offset = nextOffset;
-      session.updatedAt = now();
-      session.state = session.files.every(item => item.offset === item.size) ? 'uploaded' : 'uploading';
-      persist(session);
-      const result = publicSession(session);
-      emit('import:upload:progress', result);
-      return result;
+      session.updatedAt = updatedAt;
+      session.state = state;
     } catch (error) {
-      fs.truncateSync(target, file.offset);
+      failure = error;
+      if (truncated) {
+        try { fs.truncateSync(target, parsedOffset); } catch (rollbackError) { error.rollbackError = rollbackError; }
+      }
       throw error;
     } finally {
-      activeWrites.delete(writeKey);
+      writers.delete(fileId);
+      if (!writers.size) activeWrites.delete(id);
+      if (failure) {
+        try { expireIfIdle(session); } catch (cleanupError) { failure.cleanupError = cleanupError; }
+      }
     }
+    const result = publicSession(session);
+    emit('import:upload:progress', result);
+    return result;
+  }
+
+  function inactiveWriteError() {
+    return uploadError(L('Upload session expired before the chunk completed.', 'De uploadsessie verliep voordat de chunk voltooid was.'), 409, 'UPLOAD_INACTIVE');
   }
 
   function cleanupParts(session) {
     for (const file of session.files) fs.rmSync(filePath(session.id, file.id), { force: true });
+    pendingCleanup.delete(session.id);
   }
 
-  function cancel(id, owner) {
-    const session = load(id);
-    assertOwner(session, owner);
-    if (session.files.some(file => activeWrites.has(`${id}:${file.id}`))) throw uploadError('Wacht tot de actieve chunk is gestopt.', 409, 'UPLOAD_BUSY');
+  function terminate(session, state) {
+    const updatedAt = now();
+    persist({ ...session, state, updatedAt });
+    session.state = state;
+    session.updatedAt = updatedAt;
+    pendingCleanup.add(session.id);
     cleanupParts(session);
-    session.state = 'cancelled';
-    session.updatedAt = now();
-    persist(session);
     const result = publicSession(session);
-    emit('import:upload:cancelled', result);
+    emit(`import:upload:${state}`, result);
     return result;
   }
 
-  function expireOne(session) {
-    cleanupParts(session);
-    session.state = 'expired';
-    session.updatedAt = now();
-    persist(session);
-    emit('import:upload:expired', publicSession(session));
+  function cancel(id, owner) {
+    const session = ownedSession(id, owner);
+    assertActive(session);
+    if (activeWrites.has(id)) throw uploadError(L('Wait until the active chunk has stopped.', 'Wacht tot de actieve chunk is gestopt.'), 409, 'UPLOAD_BUSY');
+    return terminate(session, 'cancelled');
+  }
+
+  function expireIfIdle(session) {
+    // The original absolute TTL still governs commits. Defer only deletion while a stream owns a part.
+    if (!ACTIVE_STATES.has(session.state) || session.expiresAt > now() || activeWrites.has(session.id)) return false;
+    terminate(session, 'expired');
+    return true;
   }
 
   function expire() {
     let count = 0;
+    const errors = [];
     for (const session of sessions.values()) {
-      if (ACTIVE_STATES.has(session.state) && session.expiresAt <= now() && !session.files.some(file => activeWrites.has(`${session.id}:${file.id}`))) {
-        expireOne(session);
-        count += 1;
+      try {
+        if (pendingCleanup.has(session.id)) cleanupParts(session);
+        else if (expireIfIdle(session)) count += 1;
+      } catch (error) {
+        errors.push(error);
       }
     }
+    if (errors.length) throw new AggregateError(errors, 'Upload cleanup failed');
     return count;
   }
 

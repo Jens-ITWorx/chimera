@@ -188,11 +188,4 @@ test('action service has no network or PSN provider dependency and live binding 
   const live = createUnsupportedLiveTrophyAdapter();
   assert.equal(live.status().available, false);
   assert.match(live.status().reason, /unsupported|version-pinned/i);
-
-  const status = fs.readFileSync(
-    path.join(__dirname, '../../docs/autonomous/CH-0905_TROPHY_ADAPTER_STATUS.md'),
-    'utf8',
-  );
-  assert.match(status, /unsupported/i);
-  assert.match(status, /version-pinned/i);
 });

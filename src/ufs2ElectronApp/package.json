@@ -26,11 +26,13 @@
     "asar": true,
     "files": [
       "main.js",
+      "converter-process.js",
       "preload.js",
       "renderer/**",
       "package.json"
     ],
     "extraResources": [
+      { "from": "../core/output-file.js", "to": "output-file.js" },
       {
         "from": "UFS2imageexfatTools",
         "to": "UFS2imageexfatTools",

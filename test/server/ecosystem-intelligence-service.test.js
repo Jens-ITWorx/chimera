@@ -9,12 +9,13 @@ const path = require('path');
 const { SettingsStore } = require('../../src/persistence/settings-store');
 const { createEcosystemIntelligenceService, repoSlug, sameVersion, compareVersionish, versionFromFilename, componentForPayload } = require('../../src/services/ecosystem-intelligence-service');
 
-function fixture({ withWebhook = false, payloadManager = null } = {}) {
+function fixture({ withWebhook = false, payloadManager = null, volumes = [] } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chimera-ecosystem-intelligence-'));
   const paths = Object.fromEntries(['backups', 'cache', 'tmp'].map(name => [name, path.join(root, name)]));
   for (const directory of Object.values(paths)) fs.mkdirSync(directory, { recursive: true });
   const settings = new SettingsStore(path.join(root, 'config', 'settings.json'));
   settings.set('ftp.host', '127.0.0.1');
+  settings.set('ecosystem.componentVersionLegacyContext', { host: '127.0.0.1', profileId: '', port: 8084 });
   settings.set('ecosystem.componentVersions', { elfldr: 'v1.0.0', websrv: 'v1.0.0' });
   const secretValues = new Map(withWebhook ? [['discord.webhookUrl', 'https://discord.com/api/webhooks/1/test']] : []);
   const secrets = {
@@ -49,8 +50,9 @@ function fixture({ withWebhook = false, payloadManager = null } = {}) {
   };
   const db = {
     getPayloadCatalog: () => catalog,
-    listGames: () => [{ game_id: 'PPSA00001', title: 'PPSA00001', prospero_name: null, prospero_icon_url: null }],
+    listGames: () => [{ game_id: 'PPSA00001', title: 'PPSA00001', installed: true, prospero_name: null, prospero_icon_url: null }],
     listBackups: () => [],
+    libraryVolumesInUse: () => volumes,
   };
   const payloadCatalog = {
     sync: async () => { syncs += 1; return []; },
@@ -61,7 +63,7 @@ function fixture({ withWebhook = false, payloadManager = null } = {}) {
     capabilities: { features: { https: { configured: true } } },
     logger: { info() {}, warn() {}, error() {} },
   });
-  return { root, paths, settings, service, components, catalog, downloads, counts: () => ({ refreshes, syncs }) };
+  return { db, root, paths, settings, service, components, catalog, downloads, counts: () => ({ refreshes, syncs }) };
 }
 
 test('repository and version normalization only accepts GitHub repositories', () => {
@@ -163,7 +165,7 @@ test('manual override is explicitly stored with manual source and used as fallba
     assert.equal(component.installedSourceConfidence, 'manual');
     assert.equal(component.installedVersion, '2.0.0');
     assert.ok(Number.isFinite(component.installedSourceSeenAt) && component.installedSourceSeenAt > 0);
-    const stored = f.settings.get('ecosystem.componentVersions', {});
+    const stored = Object.values(f.settings.get('ecosystem.componentVersionsByConsole', {}))[0];
     assert.equal(stored.websrv.version, '2.0.0');
     assert.equal(stored.websrv.source, 'manual');
     assert.equal(stored.websrv.confidence, 'manual');
@@ -193,11 +195,11 @@ test('explicit manual override exposes conflicts and follow automatic restores r
     assert.equal(component.installedSource, 'payload-manager');
     assert.equal(component.trackingMode, 'automatic');
     assert.equal(component.manualEvidence, null);
-    assert.equal(f.settings.get('ecosystem.componentVersions', {}).websrv, undefined);
+    assert.equal(Object.values(f.settings.get('ecosystem.componentVersionsByConsole', {}))[0].websrv, undefined);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test('conflict and unknown evidence states are visible', () => {
+test('local staging is distinct from installed evidence and unknown remains visible', () => {
   const f = fixture();
   try {
     const websrvAsset = f.catalog.files.find(file => file.id === 20);
@@ -206,15 +208,80 @@ test('conflict and unknown evidence states are visible', () => {
     websrvAsset.asset_name = 'websrv_v1.1.elf';
     fs.writeFileSync(websrvAsset.local_path, Buffer.from('websrv-payload'));
     const component = f.service.componentInventory().components.find(entry => entry.id === 'websrv');
-    assert.equal(component.installedVersion, '1.0.0');
-    assert.equal(component.installedSource, 'file-hash');
-    assert.ok(component.installedVersionConflicts.length >= 1);
+    assert.equal(component.installedVersion, 'v1.0.0');
+    assert.equal(component.installedSource, 'manual');
+    assert.equal(component.installedVersionConflicts.length, 0);
+    assert.equal(component.stagedEvidence[0].source, 'local-stage');
+    f.settings.set('ecosystem.componentVersions', {});
+    const untracked = f.service.componentInventory().components.find(entry => entry.id === 'websrv');
+    assert.equal(untracked.installedVersion, '');
+    assert.equal(untracked.installedEvidence, null);
 
     f.components.push({ id: 'ghost', name: 'Ghost payload', kind: 'daemon', platform: 'ps5', repo: 'invalid/ghost', trust: 'official', risk: 'normal', dependencies: [], release: {}, compatibility: { status: 'compatible', reason: 'Testprofiel.' } });
     const ghost = f.service.componentInventory().components.find(entry => entry.id === 'ghost');
     assert.equal(ghost.installedSource, null);
     assert.equal(ghost.state, 'not-tracked');
     assert.equal(ghost.installedVersion, '');
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('compatibility and release mismatch block both planning and preparation', async () => {
+  const f = fixture();
+  try {
+    f.components[1].compatibility = { status: 'incompatible', reason: 'Runtime conflict' };
+    assert.equal(f.service.componentInventory().components[1].preparation.allowed, false);
+    assert.throws(() => f.service.selectUpdateAsset({ componentId: 'websrv' }), /Runtime conflict/);
+    await assert.rejects(f.service.prepareUpdate({ componentId: 'websrv' }), /Runtime conflict/);
+    assert.equal(f.downloads.length, 0);
+    f.components[1].compatibility.status = 'unknown';
+    f.components[1].selectedReleaseChannel = 'preview';
+    f.components[1].release = { tag: 'v3.0-beta1', assets: [{ name: 'websrv.elf', url: 'https://github.com/ps5-payload-dev/websrv/releases/download/v3.0-beta1/websrv.elf' }] };
+    assert.equal(f.service.updatePlan({ selected: ['websrv'] }).steps.at(-1).stageable, false);
+    await assert.rejects(f.service.prepareUpdate({ componentId: 'websrv' }), /selected release/i);
+    assert.equal(f.downloads.length, 0);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('same-tag replacement digest is blocked before download', async () => {
+  const f = fixture();
+  try {
+    f.components[1].selectedReleaseChannel = 'stable';
+    f.components[1].release.assets = [{ name: 'websrv.elf', url: f.catalog.files[1].asset_url, size: 200, sha256: 'c'.repeat(64) }];
+    await assert.rejects(f.service.prepareUpdate({ componentId: 'websrv' }), /selected release/i);
+    assert.equal(f.downloads.length, 0);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('failed console refresh preserves observation time and profile changes isolate manual tracking', async () => {
+  let fail = false;
+  const f = fixture({ payloadManager: { probe: async () => {
+    if (fail) throw new Error('offline fixture');
+    return { version: '0.6.1', inventory: { payloads: [{ filename: 'websrv.elf', version: '2.0.0' }] } };
+  } } });
+  try {
+    const first = await f.service.refreshConsolePayloads();
+    f.service.setComponentVersion({ id: 'websrv', version: '1.5.0' });
+    fail = true;
+    const failed = await f.service.refreshConsolePayloads();
+    assert.equal(failed.checkedAt, first.checkedAt);
+    assert.equal(f.service.componentInventory().components[1].automaticEvidence, null);
+    f.settings.set('consoleProfiles.state', { activeId: 'another-profile' });
+    assert.equal(f.service.componentInventory().components[1].installedVersion, '');
+    f.service.setComponentVersion({ id: 'websrv', version: '3.0.0' });
+    f.settings.set('consoleProfiles.state', { activeId: '' });
+    assert.equal(f.service.componentInventory().components[1].installedVersion, '1.5.0');
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('Payload Manager active version remains separate from its stored payload file', async () => {
+  const f = fixture({ payloadManager: { probe: async () => ({ version: '0.6.1', inventory: { payloads: [{ filename: 'ps5-payload-manager.elf', version: '0.5.0' }] } }) } });
+  try {
+    f.components.push({ id: 'payload-manager', name: 'Payload Manager', repo: 'itsPLK/ps5-payload-manager', dependencies: [], release: { tag: 'v0.6.1' } });
+    await f.service.refreshConsolePayloads();
+    const item = f.service.componentInventory().components.find(row => row.id === 'payload-manager');
+    assert.equal(item.runtimeVersion, '0.6.1');
+    assert.equal(item.runtimeEvidence.source, 'runtime-api');
+    assert.notEqual(item.installedVersion, '0.6.1');
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
@@ -243,7 +310,7 @@ test('preparing an update only stages the selected catalog asset and records it'
     assert.equal(result.ok, true);
     assert.equal(result.file.name, 'websrv.elf');
     assert.equal(result.file.verified, true);
-    assert.deepEqual(f.downloads, [{ source_id: 2, asset_name: 'websrv.elf' }]);
+    assert.deepEqual(f.downloads, [{ source_id: 2, asset_name: 'websrv.elf', expectedVersion: 'v2.0.0', expectedUrl: 'https://github.com/ps5-payload-dev/websrv/releases/download/v2/websrv.elf', expectedHash: 'b'.repeat(64) }]);
     assert.match(result.nextStep, /bewust/);
     assert.equal(f.service.activityHistory()[0].type, 'updates');
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
@@ -311,5 +378,47 @@ test('health notifications cannot be enabled without an encrypted webhook', () =
   try {
     assert.throws(() => f.service.setHealthOptions({ notificationsEnabled: true }), /Discord-webhook/);
     assert.equal(f.service.setHealthOptions({ notificationsEnabled: false }).notificationsEnabled, false);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('a game folder that is gone or empty while copies are registered on it is a critical health alert', async () => {
+  const library = fs.mkdtempSync(path.join(os.tmpdir(), 'chimera-library-root-'));
+  const empty = path.join(library, 'empty'); const full = path.join(library, 'full'); const gone = path.join(library, 'unplugged');
+  fs.mkdirSync(empty); fs.mkdirSync(path.join(full, 'Game'), { recursive: true });
+  const f = fixture({ volumes: [{ volumeId: 1, mountPath: empty, copies: 26 }, { volumeId: 2, mountPath: full, copies: 1 }, { volumeId: 3, mountPath: gone, copies: 4 }] });
+  try {
+    const report = await f.service.runHealth({ persist: false });
+    const alerts = report.alerts.filter(alert => alert.id === 'library-root-empty');
+    assert.equal(alerts.length, 2);
+    assert.ok(alerts.every(alert => alert.severity === 'critical'));
+    assert.match(alerts.map(alert => alert.title).join(' '), /leeg/);
+    assert.match(alerts.map(alert => alert.title).join(' '), /niet gevonden/);
+    assert.ok(alerts.some(alert => /26 gamekopie/.test(alert.detail)));
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); fs.rmSync(library, { recursive: true, force: true }); }
+});
+
+test('a game with a present library copy counts as backed up', async () => {
+  const f = fixture();
+  try {
+    const before = await f.service.runHealth({ persist: false });
+    assert.ok(before.alerts.some(alert => alert.id === 'backup-coverage'));
+    f.db.titlesWithLibraryCopy = () => ['PPSA00001'];
+    const after = await f.service.runHealth({ persist: false });
+    assert.equal(after.alerts.some(alert => alert.id === 'backup-coverage'), false);
+    assert.equal(after.library.withoutBackup, 0);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('library alerts stay listed but only console alerts lower the health score', async () => {
+  const f = fixture();
+  try {
+    const report = await f.service.runHealth({ persist: false, notify: false });
+    const library = report.alerts.filter(alert => alert.scope === 'library');
+    assert.ok(library.some(alert => alert.id === 'backup-coverage'), 'backup coverage is a library alert');
+    const weight = { critical: 25, warning: 10, info: 2 };
+    const consolePenalty = report.alerts.filter(alert => alert.scope === 'console').reduce((sum, alert) => sum + weight[alert.severity], 0);
+    assert.equal(report.score, Math.max(0, 100 - consolePenalty));
+    const optional = report.alerts.find(alert => alert.id === 'optional-services');
+    if (optional) assert.doesNotMatch(optional.detail, /\(\d+\)/, 'no port numbers for users');
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });

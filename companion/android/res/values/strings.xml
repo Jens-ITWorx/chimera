@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Chimera</string>
+    <string name="change_server">Server address</string>
+    <string name="server_hint">https://chimera.example.org</string>
+    <string name="connect">Open Chimera</string>
+    <string name="reload">Reload</string>
+    <string name="home">Chimera home</string>
+    <string name="wake_ps5">Wake PS5</string>
+    <string name="invalid_server">Enter the HTTPS address of your Chimera server.</string>
+    <string name="connection_failed">Chimera is unreachable. Check the server address and your connection.</string>
+    <string name="tls_failed">Android could not verify the server certificate.</string>
+    <string name="redirect_blocked">Chimera redirected to a different server. Check the saved address.</string>
+    <string name="browser_missing">No browser is available to open this link.</string>
+    <string name="check_update">Check for update</string>
+    <string name="update_title">Update available</string>
+    <string name="update_message">Chimera %1$s is available (installed: %2$s).</string>
+    <string name="update_now">Update</string>
+    <string name="update_later">Later</string>
+    <string name="update_unpublished">This server has not published an Android update.</string>
+    <string name="update_current">Chimera is up to date.</string>
+    <string name="update_downloading">Downloading Chimera %1$s…</string>
+    <string name="update_check_failed">Could not check for updates right now.</string>
+    <string name="setup_title">Connect to Chimera</string>
+    <string name="setup_detail">Enter the HTTPS address of your Chimera server to open your library.</string>
+    <string name="connection_title">Could not open Chimera</string>
+    <string name="retry_connection">Try again</string>
+    <string name="loading_chimera">Loading Chimera</string>
+    <string name="server_failed">The Chimera server returned an error. Try again in a moment.</string>
+    <string name="files_unavailable">No app is available to choose files.</string>
+    <string name="download_in_browser">Open Chimera in your browser to download this file.</string>
+    <string name="download_started">Downloading %1$s…</string>
+</resources>

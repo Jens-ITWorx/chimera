@@ -15,12 +15,13 @@ const RUNTIME_DEFINITIONS = Object.freeze([
   { id: 'system-state', name: 'System State Manager', pattern: /^systemstatemanager/i, port: 9112 },
   { id: 'chimera-beacon', name: 'Chimera Beacon', pattern: /^chimera-beacon/i, port: 9234 },
 ]);
+// Reasons are getters: the interface language is only known after startup.
 const RECOMMENDED_PAYLOADS = Object.freeze({
-  'chimera-beacon': { risk: 'normal', reason: 'Read-only model-, temperatuur- en uptimetelemetrie voor de Chimera-watchdog.' },
-  klogsrv: { risk: 'advanced', reason: 'Gestandaardiseerde kernel-logstream voor het Chimera Tijdlijn-scherm.' },
-  'ps5debug-ng': { risk: 'advanced', reason: 'Levert read-only firmware-, branding- en voorgrondgame-informatie aan Live Session.' },
-  zftpd: { risk: 'advanced', reason: 'Alternatieve zero-copy FTP/HTTP-server; alleen overwegen na vergelijking met de huidige FTP-dienst.' },
-  'ps5-linux-loader': { risk: 'expert', reason: 'Alleen voor de geïsoleerde Linux-preflight; nooit automatisch installeren of starten.' },
+  'chimera-beacon': { risk: 'normal', get reason() { return L('Reads model, temperature and uptime for the Chimera watchdog. Changes nothing.', 'Read-only model-, temperatuur- en uptimetelemetrie voor de Chimera-watchdog.'); } },
+  klogsrv: { risk: 'advanced', get reason() { return L('Sends the PS5 system log to the Chimera Timeline screen.', 'Gestandaardiseerde kernel-logstream voor het Chimera Tijdlijn-scherm.'); } },
+  'ps5debug-ng': { risk: 'advanced', get reason() { return L('Tells Live details the firmware and the game in front. Changes nothing.', 'Levert read-only firmware-, branding- en voorgrondgame-informatie aan Live Session.'); } },
+  zftpd: { risk: 'advanced', get reason() { return L('Another FTP and web file server. Only worth it if it works better than the current FTP service.', 'Alternatieve zero-copy FTP/HTTP-server; alleen overwegen na vergelijking met de huidige FTP-dienst.'); } },
+  'ps5-linux-loader': { risk: 'expert', get reason() { return L('Only for trying Linux on the PS5. Chimera never installs or starts it by itself.', 'Alleen voor de geïsoleerde Linux-preflight; nooit automatisch installeren of starten.'); } },
 });
 
 function safeText(value, limit = 500) {

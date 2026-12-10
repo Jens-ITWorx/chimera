@@ -79,7 +79,7 @@ test('durable transfer queue restores interrupted jobs and requires an explicit 
     assert.equal(restored.jobs[0].id, queued.jobId);
     assert.equal(restored.jobs[0].status, 'interrupted');
     assert.equal(restored.jobs[0].retryable, true);
-    assert.deepEqual(restored.policy, { windowStart: '23:00', windowEnd: '06:00', bandwidthLimitSupported: false });
+    assert.deepEqual(restored.policy, { windowStart: '23:00', windowEnd: '06:00', maxMbps: 0, bandwidthLimitSupported: true });
     second.setPolicy({ windowStart: null, windowEnd: null });
     second.resume();
     assert.equal(second.retry(queued.jobId), true);
@@ -104,4 +104,53 @@ test('durable transfer descriptors reject secrets and automatic retries are boun
   assert.equal(attempts, 2);
   assert.equal(service.state().jobs[0].status, 'done');
   service.close();
+});
+
+test('progress and persistence are bounded while completion is broadcast immediately', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chimera-transfer-throttle-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const storageFile = path.join(root, 'transfer-queue.json');
+  const broadcasts = [];
+  const service = createTransferService({ ftp: {}, broadcast: (_channel, state) => broadcasts.push({ ...state.jobs[0], progress: { ...state.jobs[0]?.progress } }), logger: { info() {}, warn() {}, error() {} }, getCredentials: () => ({}), storageFile, progressPersistMs: 60_000 });
+  const writes = t.mock.method(fs, 'writeFileSync');
+  const job = service.enqueue('upload', { label: 'Large file' }, async ({ progress }) => {
+    for (let index = 1; index <= 200; index++) progress({ bytesOverall: index, size: 200, name: 'big.bin' });
+    return { ok: true };
+  });
+  await job.promise;
+  const queueWrites = writes.mock.calls.filter(call => String(call.arguments[0]).startsWith(storageFile)).length;
+  assert.ok(broadcasts.length < 10, 'a burst is projected only a bounded number of times');
+  assert.ok(broadcasts.some(item => item.status === 'active' && item.progress.transferred > 0));
+  assert.equal(broadcasts.at(-1).status, 'done');
+  assert.equal(broadcasts.at(-1).progress.percent, 100);
+  assert.ok(queueWrites <= 4, `queue file written ${queueWrites} times for 200 progress steps`);
+  const saved = JSON.parse(fs.readFileSync(storageFile, 'utf8'));
+  assert.equal(saved.jobs.find(item => item.id === job.jobId).status, 'done', 'state changes are persisted immediately');
+});
+
+// 2026-11-20: work interrupted by a restart that has no descriptor cannot be retried, so "Clear done"
+// removes it; interrupted work that can be retried stays.
+test('clearing finished work also removes interrupted work that cannot be retried', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chimera-transfer-clear-'));
+  const storageFile = path.join(root, 'transfer-queue.json');
+  const logger = { info() {}, warn() {}, error() {} };
+  try {
+    const first = createTransferService({ ftp: {}, broadcast() {}, logger, getCredentials: () => ({}), storageFile });
+    first.registerExecutor('fixture', descriptor => async () => ({ value: descriptor.value }));
+    first.pause();
+    const retryable = first.enqueue('download', { label: 'Kan opnieuw', descriptor: { kind: 'fixture', value: 1 } });
+    const plain = first.enqueue('upload', { label: 'Zonder descriptor' }, async () => ({ ok: true }));
+    plain.promise.catch(() => {});
+    first.close();
+    const second = createTransferService({ ftp: {}, broadcast() {}, logger, getCredentials: () => ({}), storageFile });
+    second.registerExecutor('fixture', descriptor => async () => ({ value: descriptor.value }));
+    const restored = second.state().jobs;
+    const plainRestored = restored.find(job => job.id === plain.jobId);
+    if (plainRestored) assert.equal(plainRestored.status, 'interrupted');
+    second.clearDone();
+    const after = second.state().jobs.map(job => job.id);
+    assert.ok(after.includes(retryable.jobId), 'retryable interrupted work stays');
+    assert.ok(!after.includes(plain.jobId), 'interrupted work without a descriptor is cleared');
+    second.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

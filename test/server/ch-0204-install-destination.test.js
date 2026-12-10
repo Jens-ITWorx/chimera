@@ -66,10 +66,35 @@ test('execution resolves the selected volume again and rejects changed evidence'
 test('normal UI submits volume id and keeps raw path behind Expert details', () => {
   const root = path.join(__dirname, '..', '..');
   const html = fs.readFileSync(path.join(root, 'renderer', 'index.html'), 'utf8');
-  const modal = fs.readFileSync(path.join(root, 'renderer', 'modules', 'modal.js'), 'utf8');
+  const modal = fs.readFileSync(path.join(root, 'src', 'renderer', 'modal.js'), 'utf8');
   const registry = fs.readFileSync(path.join(root, 'src', 'server', 'create-registry.js'), 'utf8');
   assert.match(html, /<select id="install-destination-volume"/);
   assert.match(html, /<details id="install-expert-destination"[^>]+data-expert-only="true"/);
   assert.match(modal, /destinationVolumeId: destination\.destinationVolumeId/);
   assert.match(registry, /resolveForExecution\(\{ volumeId: input\.destinationVolumeId, requiredBytes, titleId: id \}\)/);
+});
+
+test('PPSA and PPSB destinations retain the exact title identity', () => {
+  const selector = service({ value: volume() });
+  for (const titleId of ['PPSA00001', 'PPSB00002']) {
+    const [destination] = selector.listDestinations({ titleId: titleId.toLowerCase() }).destinations;
+    assert.equal(destination.suggestedRemotePath, `/mnt/sandbox/pfsmnt/${titleId}-app`);
+  }
+});
+test('missing, expired, invalid or future capability provenance cannot enable installation', () => {
+  for (const evidence of [null, {}, { source: 'sentinel' }, { observedAt: now }, { source: 'sentinel', observedAt: Infinity }, { source: 'sentinel', observedAt: now + 1 }, { source: 'sentinel', observedAt: now - 120_000 }]) {
+    const current = { value: volume({ capabilityEvidence: evidence }) };
+    const selector = service(current);
+    assert.equal(selector.listDestinations({ requiredBytes: 100 }).destinations[0].eligible, false);
+    assert.throws(() => selector.resolveForExecution({ volumeId: 10, requiredBytes: 100 }), /no longer eligible/);
+  }
+});
+
+test('semantic destinations are restricted to the captured console profile including legacy compatibility',()=>{
+ const devices=[null,'legacy-console','profile-a','profile-b'].map((consoleProfileId,index)=>({id:index,consoleProfileId,availabilityState:'available',volumes:[volume({id:index})]}));
+ for(const [profile,expected]of [['profile-a',['2']],['profile-b',['3']],['legacy-console',['0','1']]]){const s=createInstallDestinationService({inventory:{list:()=>({devices})},consoleProfileId:profile,now:()=>now});assert.deepEqual(s.listDestinations().destinations.map(v=>v.volumeId),expected);}
+});
+test('read-only destination refresh re-evaluates changed capacity without enabling stale evidence',async()=>{
+ let current=volume(),calls=0;const s=createInstallDestinationService({inventory:{list:()=>({devices:[{id:1,availabilityState:'available',volumes:[current]}]})},now:()=>now,refreshInventory:async()=>{calls++;current=volume({freeBytes:1});return {available:true,observedAt:now};}});
+ const result=await s.refreshDestinations({requiredBytes:100});assert.equal(calls,1);assert.equal(result.refresh.consoleWrites,0);assert.equal(result.destinations[0].eligible,false);assert.throws(()=>s.listDestinations({requiredBytes:Infinity}),{code:'DESTINATION_SIZE_INVALID'});
 });

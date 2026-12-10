@@ -36,15 +36,28 @@ let firmware   = [];        // firmware folders with .games[]
 let jobs       = new Map(); // id → job
 let patchIndex = new Map(); // game_id → Set<fw.name>  (rebuilt whenever firmware changes)
 let queuePaused = true;     // mirrors main-process queuePaused flag
+let cleaningTemp = false;
 
 // ── Tabs ──────────────────────────────────────────────────────────────────────
 
-qsa('.tab').forEach(tab => {
+const tabs = qsa('.tab');
+tabs.forEach((tab, index) => {
   tab.addEventListener('click', () => {
-    qsa('.tab').forEach(t => t.classList.remove('active'));
-    qsa('.panel').forEach(p => p.classList.remove('active'));
-    tab.classList.add('active');
-    el(`panel-${tab.dataset.tab}`).classList.add('active');
+    for (const candidate of tabs) {
+      const active = candidate === tab;
+      candidate.classList.toggle('active', active);
+      candidate.setAttribute('aria-selected', String(active));
+      candidate.tabIndex = active ? 0 : -1;
+      el(candidate.getAttribute('aria-controls')).classList.toggle('active', active);
+    }
+  });
+  tab.addEventListener('keydown', event => {
+    const target = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: tabs.length - 1 }[event.key];
+    if (!Number.isInteger(target)) return;
+    event.preventDefault();
+    const next = tabs[(target + tabs.length) % tabs.length];
+    next.click();
+    next.focus();
   });
 });
 
@@ -825,6 +838,7 @@ function renderQueue() {
   el('queue-summary').textContent = summary.length ? summary.join(' · ') : 'No jobs.';
 
   el('queue-empty').style.display = arr.length ? 'none' : '';
+  el('queue-cleanup-temp').disabled = cleaningTemp || Boolean(running);
   updateQueueBadge();
 
   if (!arr.length) { list.innerHTML = ''; return; }
@@ -856,6 +870,8 @@ function renderQueue() {
 
       const phaseEl = card.querySelector('.job-card-phase');
       if (phaseEl) phaseEl.textContent = phase;
+      const cancel = card.querySelector('.job-cancel-btn');
+      if (cancel) cancel.disabled = job.canCancel === false;
 
       const pctEl = card.querySelector('.job-pct');
       if (pctEl) pctEl.textContent = `${pct}%`;
@@ -894,7 +910,7 @@ function jobCardHtml(job) {
       ${pillHtml(job.status)}
       <div class="job-card-actions">
         ${job.status === 'running' || job.status === 'queued'
-          ? `<button class="job-cancel-btn danger" data-id="${job.id}" style="padding:2px 8px;font-size:11px;">Cancel</button>` : ''}
+          ? `<button class="job-cancel-btn danger" data-id="${job.id}" ${job.canCancel === false ? 'disabled' : ''} style="padding:2px 8px;font-size:11px;">Cancel</button>` : ''}
         ${job.status === 'error'
           ? `<button class="job-retry-btn" data-id="${job.id}" style="padding:2px 8px;font-size:11px;">↺ Retry</button>` : ''}
         ${job.status === 'done'
@@ -915,7 +931,16 @@ function jobCardHtml(job) {
 
 function bindJobCardEvents(list) {
   list.querySelectorAll('.job-cancel-btn').forEach(b => {
-    b.addEventListener('click', () => api.queueCancel(Number(b.dataset.id)));
+    b.addEventListener('click', async () => {
+      b.disabled = true;
+      try {
+        const reply = await api.queueCancel(Number(b.dataset.id));
+        if (!reply.success) throw new Error(reply.error || 'This job is no longer active.');
+      } catch (error) {
+        alert(error.message);
+        b.disabled = jobs.get(Number(b.dataset.id))?.canCancel === false;
+      }
+    });
   });
   list.querySelectorAll('.job-retry-btn').forEach(b => {
     b.addEventListener('click', () => api.queueRetry(Number(b.dataset.id)));
@@ -974,6 +999,7 @@ el('queue-clear-done').addEventListener('click', async () => {
 
 el('queue-cleanup-temp').addEventListener('click', async () => {
   const btn = el('queue-cleanup-temp');
+  cleaningTemp = true;
   btn.disabled = true;
   btn.textContent = '🧹 Cleaning…';
   try {
@@ -987,7 +1013,11 @@ el('queue-cleanup-temp').addEventListener('click', async () => {
     btn.textContent = '✗ Cleanup failed';
     console.error('[CleanTemp]', e);
   }
-  setTimeout(() => { btn.disabled = false; btn.textContent = '🧹 Clean Temp'; }, 3000);
+  setTimeout(() => {
+    cleaningTemp = false;
+    btn.textContent = '🧹 Clean Temp';
+    renderQueue();
+  }, 3000);
 });
 
 // ── Boot ──────────────────────────────────────────────────────────────────────

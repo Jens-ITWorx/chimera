@@ -92,3 +92,58 @@ test('disk-full staging and cancel preserve diagnostic journals while removing p
     assert.deepEqual(fs.readdirSync(managed), []);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('wizard stages extracted game files without publishing archive volumes, and blocks incomplete sets', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chimera-import-archive-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const name of ['title.rar', 'title.zip', 'title.7z', 'title.part2.rar']) {
+    const { uploads, created } = await uploadedSession(root, 'archive bytes', name);
+    const archiveReader = { capability: () => ({ available: true }), async extract({ parts, output }) {
+      assert.equal(parts.length, 1);
+      assert.equal(fs.readFileSync(parts[0], 'utf8'), 'archive bytes');
+      fs.writeFileSync(path.join(output, 'game.pkg'), 'game');
+      return { bytes: 4, files: [{ relativePath: 'game.pkg', size: 4, sha256: hash('game') }] };
+    } };
+    const service = createImportStagingService({ root: path.join(root, 'staging'), uploadStore: uploads, archiveReader });
+    const job = await service.createFromUpload({ uploadSessionId: created.id, owner: 'alice', expandArchives: true });
+    if (name.includes('part2')) {
+      assert.equal(job.quarantine.code, 'ARCHIVE_PARTS');
+      assert.throws(() => service.openForInspection(job.id, 'alice'), { code: 'IMPORT_INCOMPLETE' });
+    } else {
+      const staged = service.openForInspection(job.id, 'alice');
+      assert.deepEqual(fs.readdirSync(staged.payloadPath), ['game.pkg']);
+      assert.equal(staged.components[0].sha256, hash('game'));
+      assert.equal(job.components[0].provenance, 'archive');
+    }
+    assert.equal(fs.readFileSync(uploads.openUploaded(created.id, 'alice').files[0].path, 'utf8'), 'archive bytes');
+  }
+});
+
+test('real ZIP upload is expanded, classified and published as a playable folder', { skip: !process.env.CHIMERA_ARCHIVE_READER }, async t => {
+  const JSZip = require('jszip');
+  const { createStreamingArchiveExtractor } = require('../../src/services/streaming-archive-extractor');
+  const { createImportClassifierService } = require('../../src/services/import-classifier-service');
+  const { createPortableManifestService } = require('../../src/services/portable-manifest-service');
+  const zip = new JSZip();
+  zip.file('game/sce_sys/param.json', JSON.stringify({ titleId: 'PPSA12345', titleName: 'Archive Example', contentVersion: '01.000.000' }));
+  zip.file('game/eboot.bin', 'fixture');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chimera-real-import-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { uploads, created } = await uploadedSession(root, await zip.generateAsync({ type: 'nodebuffer' }), 'game.zip');
+  const managed = path.join(root, 'library'); fs.mkdirSync(managed);
+  const jobs = createImportStagingService({ root: path.join(root, 'staging'), uploadStore: uploads, managedRoots: () => [{ id: 'primary', path: managed }],
+    archiveReader: createStreamingArchiveExtractor({ executable: process.env.CHIMERA_ARCHIVE_READER }) });
+  const job = await jobs.createFromUpload({ uploadSessionId: created.id, owner: 'alice', expandArchives: true });
+  assert.equal(job.quarantine.code, 'awaiting-validation', job.quarantine.message);
+  const classifier = createImportClassifierService({ stagingStore: jobs });
+  assert.equal((await classifier.classify(job.id, 'alice')).status, 'classified');
+  const manifests = createPortableManifestService({ stagingStore: jobs });
+  const preview = manifests.preview(job.id, 'alice', {});
+  manifests.create(job.id, 'alice', {});
+  jobs.markReady(job.id, 'alice', { inspectionPassed: true, userValidated: true });
+  await jobs.finalize(job.id, 'alice', { managedRootId: 'primary', relativePath: preview.destination });
+  const folder = path.join(managed, preview.destination, 'base');
+  assert.equal(fs.readFileSync(path.join(folder, 'eboot.bin'), 'utf8'), 'fixture');
+  const { readLocalMetadata } = require('../../src/services/local-library-scanner');
+  assert.equal((await readLocalMetadata(folder, true)).game_id, 'PPSA12345');
+});

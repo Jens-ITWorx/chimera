@@ -326,7 +326,7 @@ function createGameUpdateService({ db, ftp, paths, settings = null, logger = con
       if (!version) {
         const unavailable = {
           gameId: id, status: 'source-required', checkedAt: Date.now(), source: null,
-          reason: 'PS5-versionFileUri niet gevonden in lokale param.json. Voeg een leesbare gamebron toe of gebruik Advanced.',
+          reason: L('Chimera cannot find the update address of this game in its local copy. Add a readable copy of the game or use Advanced.', 'PS5-versionFileUri niet gevonden in lokale param.json. Voeg een leesbare gamebron toe of gebruik Advanced.'),
         };
         discoveries[id] = unavailable; saveDiscoveries();
         return { ...unavailable };

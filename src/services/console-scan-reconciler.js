@@ -1,6 +1,8 @@
 'use strict';
 
+const { cleanTitleName, isPlaceholderTitleName } = require('../core/title-name');
 const { createV3Repositories } = require('./v3-repositories');
+const { persistStorageObservation } = require('./ps5-storage-observation');
 
 const OBSERVED_STATE = new Set(['complete', 'partial', 'inaccessible']);
 
@@ -121,24 +123,34 @@ function deriveRelativePath(filePath) {
 
 function platformFromTitleId(titleId) {
   if (String(titleId).startsWith('CUSA')) return 'ps4';
-  if (String(titleId).startsWith('PPSA')) return 'ps5';
+  if (/^PPS[AB]/.test(String(titleId))) return 'ps5';
   return 'unknown';
 }
 
 function getOrCreateTitle(db, { titleId = '', title = '', contentId = '' }) {
   const normalized = toText(titleId, '').toUpperCase();
   const existing = firstRow(db.runQuery(`
-    SELECT id FROM titles
+    SELECT id, name FROM titles
     WHERE title_id = ${quote(normalized)}
     LIMIT 1
   `));
-  if (existing?.id) return toInteger(existing.id, 0);
+  if (existing?.id) {
+    // A title first seen without metadata carries its ID as name; a later scan that read the
+    // console's param.sfo/param.json fills it in. Names from any other source are kept.
+    const scannedName = cleanTitleName(toText(title, ''));
+    const currentName = toText(existing.name, '');
+    if (!isPlaceholderTitleName(scannedName, normalized) && (!currentName || currentName.toUpperCase() === normalized)) {
+      db.runMutatingSqlWithParams(`UPDATE titles SET name = @name, sort_name = @name, updated_at = datetime('now') WHERE id = @id`,
+        { name: scannedName, id: toInteger(existing.id, 0) });
+    }
+    return toInteger(existing.id, 0);
+  }
   // Legacy scans may discover managed homebrew IDs such as FAKE00000. Only
   // already-registered nonstandard IDs are accepted; scans cannot create an
   // arbitrary title outside the normal CUSA/PPSA namespaces.
-  if (!/^(?:CUSA|PPSA)\d{5}$/i.test(normalized)) return 0;
+  if (!/^(?:CUSA|PPS[AB])\d{5}$/i.test(normalized)) return 0;
 
-  const displayName = toText(title, normalized) || normalized;
+  const displayName = cleanTitleName(toText(title, normalized)) || normalized;
   db.runMutatingSqlWithParams(`
     INSERT INTO titles (platform, title_id, content_id, name, sort_name, region, metadata_source)
     VALUES (@platform, @titleId, @contentId, @name, @sortName, @region, 'scan')
@@ -333,6 +345,7 @@ function reconcileConsoleScan(db, scanResult = {}, options = {}) {
   if (!db || !scanResult || !Array.isArray(scanResult.games)) {
     return { applied: false, reason: 'invalid-scan-result', upserted: 0, cleared: 0 };
   }
+  if (scanResult.storageChanged === true) return { applied:false,reason:'storage-changed-during-scan',upserted:0,cleared:0 };
 
   const provider = normalizeProvider(scanResult.provider, 'ftp');
   const consoleProfileId = normalizeProfileId(options.consoleProfileId || scanResult.consoleProfileId || options.profileId);
@@ -367,11 +380,13 @@ function reconcileConsoleScan(db, scanResult = {}, options = {}) {
   let cleared = 0;
 
   const scope = provider === 'local' ? 'local' : 'console';
+  const bindStorage = scope === 'console' ? persistStorageObservation(db,scanResult.storageObservation,consoleProfileId) : () => null;
 
   for (const row of coverage) {
     const rawRoot = row.root || '';
     const state = sanitizeCoverageState(row.coverage_state || 'unknown');
-    const volumeId = getOrCreateStorageVolume(db, {
+    const mappedRoot = bindStorage(rawRoot);
+    const volumeId = mappedRoot?.volumeId || getOrCreateStorageVolume(db, {
       deviceId: getOrCreateStorageDevice(db, {
         scope,
         fingerprint: deriveDeviceFingerprint(rawRoot),
@@ -407,19 +422,20 @@ function reconcileConsoleScan(db, scanResult = {}, options = {}) {
     });
     if (!rowTitleId) continue;
 
-    const normalizedPath = normalizeScanRoot(game.ftp_path || '');
+    const normalizedPath = normalizeScanRoot(game.storagePath || game.ftp_path || '');
     if (!normalizedPath) continue;
     const location = `legacy:${normalizedPath}`;
     const observedRoot = inferRootForPath(normalizedPath, allRoots) || scanRoot;
     const relativeKey = deriveRelativePath(normalizedPath);
-    const deviceId = getOrCreateStorageDevice(db, {
+    const backing = bindStorage(normalizedPath);
+    const deviceId = backing?.deviceId || getOrCreateStorageDevice(db, {
       scope,
       fingerprint: deriveDeviceFingerprint(normalizedPath),
       displayName: `Legacy ${deriveDeviceFingerprint(normalizedPath)}`,
       availabilityState: inferCoverageByRoot(observedRoot, completeRoots) === 'complete' ? 'available' : 'unavailable',
       seenAt: observedAt,
     });
-    const volumeId = getOrCreateStorageVolume(db, {
+    const volumeId = backing?.volumeId || getOrCreateStorageVolume(db, {
       deviceId,
       volumeKey: deriveVolumeKey(normalizedPath),
       mountPath: normalizedPath,
@@ -442,24 +458,51 @@ function reconcileConsoleScan(db, scanResult = {}, options = {}) {
         path: location,
         relativePath: relativeKey,
         provider,
+        runtimePath:game.ftp_path,
+        storage:backing ? {identityKind:backing.identityKind,sourcePath:backing.sourcePath,mountFrom:backing.volume.mountFrom,mountPath:backing.volume.mountPath,
+          observedAt:scanResult.storageObservation.observedAt,source:scanResult.storageObservation.contract} : null,
       }),
       compatibleContext: relativeKey,
     });
     if (install?.ok) upserted += 1;
+    // A drive identified by itself supersedes the slot-only and path-only records of the same install:
+    // those described this very title at this very path before Chimera could tell drives apart.
+    if (install?.ok && backing) db.runMutatingSqlWithParams(`
+      UPDATE console_installs SET install_state='stale',updated_at=datetime('now')
+       WHERE title_id=@titleId AND console_profile_id=@profileId AND remote_location_key=@location AND volume_id!=@volumeId
+         AND volume_id IN (SELECT v.id FROM storage_volumes v JOIN storage_devices d ON d.id=v.device_id
+           WHERE (d.adapter_id IS NULL AND d.stable_fingerprint LIKE 'legacy:%')
+              OR (@identified = 1 AND d.stable_fingerprint LIKE 'mount-slot:%'))`,
+      {titleId:rowTitleId,profileId:consoleProfileId,location,volumeId,identified:backing.identityKind === 'mount-slot' ? 0 : 1});
 
     observedInstallKeys.add(`${rowTitleId}|${location}`);
   }
 
-  const existingInstalls = db.runQuery(`
-    SELECT ci.id, ci.title_id, ci.volume_id, ci.remote_location_key, ci.last_seen_at
+  const existingInstalls = (typeof db.runInternalQuery === 'function' ? db.runInternalQuery : db.runQuery)(`
+    SELECT ci.id, ci.title_id, ci.volume_id, ci.remote_location_key, ci.last_seen_at, ci.install_state, d.adapter_id
     FROM console_installs ci
+    JOIN storage_volumes v ON v.id=ci.volume_id JOIN storage_devices d ON d.id=v.device_id
     WHERE ci.console_profile_id = ${quote(consoleProfileId)}
   `);
 
   for (const install of existingInstalls) {
     const remotePath = String(install.remote_location_key || '').replace(/^legacy:/, '');
-    const installRoot = inferRootForPath(remotePath, [...completeRoots]);
+    const installRoot = inferRootForPath(remotePath, allRoots);
     if (!installRoot || !completeRoots.has(installRoot)) continue;
+    // 2026-11-12 live: a game deleted on the PS5 stayed "installed" in the library. The console's own SSD
+    // (/user/app, the sandbox mounts) is not a removable disk that could be swapped at a mount slot, so a
+    // complete scan of that root is enough to call a missing title absent. Extended and USB storage keep
+    // every identity check below.
+    const internalStorage = remotePath.startsWith('/user/app/') || remotePath.startsWith('/mnt/sandbox/pfsmnt/');
+    if (!internalStorage) {
+      const currentStorage = bindStorage(remotePath);
+      if (scanResult.storageReadAttempted && !currentStorage) continue;
+      if (currentStorage && (currentStorage.identityKind === 'mount-slot' || currentStorage.volumeId !== toInteger(install.volume_id))) continue;
+      // A missing helper/sensor observation cannot establish absence on a retained
+      // identified disk merely because its former mount slot was scanned.
+      if (!currentStorage && scanResult.storageObservation) continue;
+      if (!currentStorage && install.adapter_id === 'ps5upload-readonly-storage') continue;
+    }
     if (observedInstallKeys.has(`${toInteger(install.title_id)}|legacy:${remotePath}`)) continue;
     if (toInteger(install.last_seen_at) > observedAt) continue;
     if (String(install.install_state || '').toLowerCase() === 'absent') continue;
@@ -467,12 +510,10 @@ function reconcileConsoleScan(db, scanResult = {}, options = {}) {
     db.runMutatingSqlWithParams(`
       UPDATE console_installs
          SET install_state = 'absent',
-             last_seen_at = @observedAt,
              last_confirmed_scan_run_id = @scanRunId,
              updated_at = datetime('now')
        WHERE id = @id
     `, {
-      observedAt,
       scanRunId,
       id: toInteger(install.id),
     });

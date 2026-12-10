@@ -1,9 +1,11 @@
 'use strict';
+const { L } = require('../core/localized-message');
 
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { parseSfo } = require('./local-library-scanner');
+const { parseSfo, readLocalMetadata } = require('./local-library-scanner');
+const { validatePs5FihFile } = require('./ps5-fih-validator');
 
 const TITLE_ID = /^(?:CUSA|PPSA)\d{5}$/;
 const TITLE_ID_SEARCH = /(?:CUSA|PPSA)\d{5}/ig;
@@ -53,6 +55,18 @@ function heuristicType(relativePath) {
 }
 
 function defaultPackageInspector(filename, relativePath, observedAt) {
+  const signatureFd = fs.openSync(filename, 'r');
+  const signature = Buffer.alloc(4);
+  try { fs.readSync(signatureFd, signature, 0, 4, 0); } finally { fs.closeSync(signatureFd); }
+  if (signature.toString('hex') === '7f464948') {
+    const validation = validatePs5FihFile(filename);
+    // Native controls may have valid declared metadata without being retail imports.
+    const metadata = validation.structurallyValid && validation.metadata?.status === 'consistent'
+      && /^PPSA\d{5}$/.test(validation.metadata.titleId) ? validation.metadata : null;
+    const evidence = value => field(value, 'ps5-fih-cnt-param-json', metadata ? 'high' : 'low', observedAt);
+    return { titleId: evidence(metadata?.titleId), contentId: evidence(metadata?.contentId), version: evidence(metadata?.version),
+      componentType: evidence(metadata?.componentType), reviewRequired: !metadata, candidates: { titleIds: metadata ? [metadata.titleId] : [], contentIds: metadata ? [metadata.contentId] : [] } };
+  }
   const stat = fs.statSync(filename);
   const length = Math.min(stat.size, 16 * 1024 * 1024);
   const descriptor = fs.openSync(filename, 'r');
@@ -86,21 +100,21 @@ function createImportClassifierService({ stagingStore, packageInspector = defaul
   const maxFiles = Number(limits.maxFiles || 10000);
   const maxDepth = Number(limits.maxDepth || 32);
 
-  function walk(root) {
+  function walk(root, knownPaths) {
     const files = [];
     const directories = [{ folder: root, relative: '', depth: 0 }];
     while (directories.length) {
       const current = directories.shift();
       if (current.depth > maxDepth) throw classifierError('Importstructuur is te diep.', 413, 'CLASSIFIER_LIMIT');
       for (const entry of fs.readdirSync(current.folder, { withFileTypes: true })) {
-        if (entry.name === '.chimera') continue;
+        if (!current.relative && entry.name === '.chimera') continue;
         const relativePath = [current.relative, entry.name].filter(Boolean).join('/');
         const fullPath = path.join(current.folder, entry.name);
         const stat = fs.lstatSync(fullPath);
-        if (stat.isSymbolicLink()) throw classifierError('Links zijn niet toegestaan in classificatiestaging.', 422, 'CLASSIFIER_LINK');
+        if (stat.isSymbolicLink()) throw classifierError(L('Links are not allowed in classification staging.', 'Links zijn niet toegestaan in classificatiestaging.'), 422, 'CLASSIFIER_LINK');
         if (stat.isDirectory()) directories.push({ folder: fullPath, relative: relativePath, depth: current.depth + 1 });
-        else if (stat.isFile() && !relativePath.endsWith('/extraction.json')) files.push({ relativePath, fullPath, size: stat.size });
-        if (files.length > maxFiles) throw classifierError('Import bevat te veel bestanden om veilig te classificeren.', 413, 'CLASSIFIER_LIMIT');
+        else if (stat.isFile() && (knownPaths.has(relativePath) || !/^\.inspection\/[^/]+\/extraction\.json$/.test(relativePath))) files.push({ relativePath, fullPath, size: stat.size });
+        if (files.length > maxFiles) throw classifierError(L('Import contains too many files to classify safely.', 'Import bevat te veel bestanden om veilig te classificeren.'), 413, 'CLASSIFIER_LIMIT');
       }
     }
     return files;
@@ -115,7 +129,9 @@ function createImportClassifierService({ stagingStore, packageInspector = defaul
     const staging = stagingStore.openForInspection(jobId, owner);
     const observedAt = now();
     const knownHashes = new Map(staging.components.map(component => [component.relativePath, component.sha256]));
-    const files = walk(staging.payloadPath);
+    const files = walk(staging.payloadPath, knownHashes);
+    const relativeFiles = new Set(files.map(file => file.relativePath));
+    let folderName = '';
     const components = [];
     const notes = [];
     const issues = [];
@@ -126,6 +142,8 @@ function createImportClassifierService({ stagingStore, packageInspector = defaul
       const sha256 = knownHashes.get(item.relativePath) || await sha256File(item.fullPath);
       if (extension === '.pkg') {
         const inspected = await packageInspector(item.fullPath, item.relativePath, observedAt);
+        if (inspected.reviewRequired === true) issues.push({ code: 'package-metadata-review-required', severity: 'review', componentId,
+          message: L('PS5 FIH metadata requires review.', 'PS5 FIH-metadata vereist controle.') });
         const titleId = evidenceValue(inspected.titleId, inspected.source || 'package-inspector', inspected.confidence || 'medium', observedAt);
         const contentId = evidenceValue(inspected.contentId, inspected.source || 'package-inspector', inspected.confidence || 'medium', observedAt);
         const version = evidenceValue(inspected.version, inspected.source || 'package-inspector', inspected.confidence || 'medium', observedAt);
@@ -140,6 +158,22 @@ function createImportClassifierService({ stagingStore, packageInspector = defaul
         if (['base', 'update'].includes(componentType.value) && (!version.value || CONFIDENCE[version.confidence] < CONFIDENCE.medium)) issues.push({ code: 'version-review-required', severity: 'review', componentId, message: 'Base/update version requires stronger evidence.' });
         components.push({ id: componentId, relativePath: item.relativePath, size: item.size, sha256, type: componentType, titleId, contentId, version, platform: normalizedId?.startsWith('CUSA') ? 'ps4' : normalizedId?.startsWith('PPSA') ? 'ps5' : 'unknown', validated: false, provenance: [{ source: titleId.source, confidence: titleId.confidence, observedAt }, { source: 'staging-sha256', confidence: 'verified', observedAt }] });
         continue;
+      }
+      if (/(?:^|\/)sce_sys\/param\.json$/.test(item.relativePath)) {
+        const prefix = item.relativePath.slice(0, -'sce_sys/param.json'.length);
+        if (relativeFiles.has(prefix + 'eboot.bin')) {
+          const metadata = await readLocalMetadata(path.dirname(path.dirname(item.fullPath)), true, true);
+          const titleId = normalizeTitleId(metadata?.game_id);
+          if (titleId?.startsWith('PPSA') && metadata.param_path === item.fullPath) {
+            const source = 'param-json';
+            folderName = metadata.title;
+            components.push({ id: componentId, relativePath: item.relativePath, size: item.size, sha256, type: field('dump_folder', source, 'high', observedAt),
+              titleId: field(titleId, source, 'high', observedAt), contentId: field(metadata.content_id, source, 'high', observedAt),
+              version: field(metadata.version, source, 'high', observedAt), platform: 'ps5', validated: false,
+              provenance: [{ source, confidence: 'high', observedAt }, { source: 'staging-sha256', confidence: 'verified', observedAt }] });
+            continue;
+          }
+        }
       }
       if (path.basename(item.relativePath).toLowerCase() === 'param.sfo') {
         const metadata = parseSfo(fs.readFileSync(item.fullPath));
@@ -177,7 +211,7 @@ function createImportClassifierService({ stagingStore, packageInspector = defaul
       jobId,
       status: needsReview ? 'review-required' : 'classified',
       classifiedAt: observedAt,
-      title: { id: field(canonicalTitleId, strongIds.length === 1 ? 'component-consensus' : 'review-required', strongIds.length === 1 ? 'high' : 'low', observedAt), platform: canonicalTitleId?.startsWith('CUSA') ? 'ps4' : canonicalTitleId?.startsWith('PPSA') ? 'ps5' : 'unknown', observedIds },
+      title: { ...(folderName && bases.length === 1 ? { name: field(folderName, 'param-json', 'high', observedAt) } : {}), id: field(canonicalTitleId, strongIds.length === 1 ? 'component-consensus' : 'review-required', strongIds.length === 1 ? 'high' : 'low', observedAt), platform: canonicalTitleId?.startsWith('CUSA') ? 'ps4' : canonicalTitleId?.startsWith('PPSA') ? 'ps5' : 'unknown', observedIds },
       components,
       issues,
       notes,

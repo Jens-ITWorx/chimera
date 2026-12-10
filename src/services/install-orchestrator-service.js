@@ -102,7 +102,7 @@ function createInstallOrchestratorService({
     job.completedAt = now();
     if (finalEvidence?.verified !== true) {
       job.status = 'needs_attention';
-      job.error = 'Finale library-/consoleverificatie bevestigde het verwachte resultaat niet.';
+      job.error = L('The final check on your PS5 did not confirm the install.', 'Finale library-/consoleverificatie bevestigde het verwachte resultaat niet.');
       persist();
       audit('install-job-needs-attention', { jobId: job.id, recipeSha256: job.recipeSnapshot.recipeSha256, outcome: finalEvidence?.outcome || 'unconfirmed', evidenceDigest: finalEvidence?.evidenceDigest || null });
       return publicJob(job);

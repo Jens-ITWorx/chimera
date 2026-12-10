@@ -116,11 +116,11 @@ function renderDbTableEl(tableId, rows, tableName) {
   const cols = Object.keys(rows[0]);
   const hasId = cols.includes('id');
   table.innerHTML = `
-    <thead><tr>${hasId ? '<th class="db-row-cb"><input type="checkbox" class="db-select-all" data-table="' + tableName + '"></th>' : ''}${cols.map(c => `<th>${escHtml(dbColumnLabel(c))}</th>`).join('')}</tr></thead>
+    <thead><tr>${hasId ? '<th class="db-row-cb"><input type="checkbox" class="db-select-all" aria-label="Select all rows" data-i18n-aria-label="db.selectRows" data-table="' + tableName + '"></th>' : ''}${cols.map(c => `<th>${escHtml(dbColumnLabel(c))}</th>`).join('')}</tr></thead>
     <tbody>
       ${rows.map(r => {
         const rowId = hasId ? r.id : '';
-        return `<tr data-row-id="${rowId}">${hasId ? `<td class="db-row-cb"><input type="checkbox" class="db-row-check" data-table="${tableName}" value="${rowId}"></td>` : ''}${cols.map(c => `<td>${escHtml(dbFormatValue(c, r[c]))}</td>`).join('')}</tr>`;
+        return `<tr data-row-id="${rowId}">${hasId ? `<td class="db-row-cb"><input type="checkbox" class="db-row-check" aria-label="${escHtml(window.tf('db.selectRow', 'Select row {id}', { id: rowId }))}" data-table="${tableName}" value="${rowId}"></td>` : ''}${cols.map(c => `<td>${escHtml(dbFormatValue(c, r[c]))}</td>`).join('')}</tr>`;
       }).join('')}
     </tbody>`;
 

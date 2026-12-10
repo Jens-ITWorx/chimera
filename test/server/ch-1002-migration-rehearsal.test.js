@@ -10,7 +10,7 @@ const initSqlJs = require('sql.js');
 const database = require('../../src/database');
 
 const MIGRATION_DIR = path.join(__dirname, '../../src/database/migrations');
-const EXPECTED_VERSIONS = Array.from({ length: 20 }, (_, index) => index + 1);
+const EXPECTED_VERSIONS = Array.from({ length: 33 }, (_, index) => index + 1);
 const quietLogger = { info() {}, warn() {}, error() {} };
 
 function resultRows(result) {
@@ -210,7 +210,7 @@ test('CH-1002 rehearses legacy, v11 and v16 migration and recovery paths', async
     }
   });
 
-  await t.test('v11 install, update and backup evidence survives through v20', async () => {
+  await t.test('v11 install, update and backup evidence survives through v21', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chimera-ch1002-v11-'));
     try {
       await buildVersionedDatabase(root, 11, {
@@ -266,6 +266,11 @@ test('CH-1002 rehearses legacy, v11 and v16 migration and recovery paths', async
       assert.equal(failed.status, 'failed');
       assert.ok(failed.snapshot_path);
       assert.ok(failed.recovery_instructions);
+      const SQL = await initSqlJs();
+      const onDisk = new SQL.Database(fs.readFileSync(path.join(root, 'chimera.db')));
+      try {
+        assert.equal(onDisk.exec('SELECT status FROM schema_migrations WHERE version=18')[0]?.values[0][0], 'failed');
+      } finally { onDisk.close(); }
       assertForeignKeysClean();
 
       stage = 'recovery-retry';
@@ -278,7 +283,7 @@ test('CH-1002 rehearses legacy, v11 and v16 migration and recovery paths', async
           (SELECT COUNT(*) FROM local_copies) AS backups,
           (SELECT COUNT(*) FROM schema_migrations WHERE status = 'applied') AS migrations
       `)[0];
-      assert.deepEqual(semanticBefore, { trophies: 1, backups: 1, migrations: 20 });
+      assert.deepEqual(semanticBefore, { trophies: 1, backups: 1, migrations: 33 });
       assertForeignKeysClean();
 
       stage = 'idempotent-reopen';
@@ -291,6 +296,9 @@ test('CH-1002 rehearses legacy, v11 and v16 migration and recovery paths', async
           (SELECT COUNT(*) FROM schema_migrations WHERE status = 'applied') AS migrations
       `)[0];
       assert.deepEqual(semanticAfter, semanticBefore);
+      for (const row of database.runQuery('SELECT snapshot_path FROM schema_migrations WHERE snapshot_path IS NOT NULL')) {
+        assert.ok(fs.existsSync(row.snapshot_path), row.snapshot_path);
+      }
       assertAllMigrationsApplied();
       assertForeignKeysClean();
     } catch (error) {

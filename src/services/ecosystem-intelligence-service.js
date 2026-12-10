@@ -8,6 +8,10 @@ const { atomicWrite } = require('../persistence/settings-store');
 
 const PAYLOAD_ASSET = /\.(?:bin|elf|js)$/i;
 const SEVERITY_WEIGHT = Object.freeze({ critical: 25, warning: 10, info: 2 });
+// Library and server housekeeping stay in the alert list, but do not lower the
+// console's own health score: a healthy PS5 must not read as 46/100 because
+// covers or backups are missing.
+const LIBRARY_ALERT_IDS = Object.freeze(new Set(['library-root-empty', 'game-metadata', 'backup-coverage', 'cheats-stale', 'save-vault-empty', 'recovery-stale', 'storage-issues', 'https-origin']));
 
 function clone(value) { return JSON.parse(JSON.stringify(value)); }
 function readJson(file, fallback) {
@@ -523,7 +527,7 @@ function createEcosystemIntelligenceService({ base, db, ftp, settings, secrets, 
     const alerts = [];
     const push = (id, severity, title, detail, action = null, context = null) => {
       const alertFingerprint = fingerprint({ id, severity, context: context || detail });
-      alerts.push({ id, severity, title, detail, action, fingerprint: alertFingerprint, acknowledged: acknowledgements[id] === alertFingerprint });
+      alerts.push({ id, severity, title, detail, action, scope: LIBRARY_ALERT_IDS.has(id) ? 'library' : 'console', fingerprint: alertFingerprint, acknowledged: acknowledgements[id] === alertFingerprint });
     };
     const host = safeText(settings.get('ftp.host', ''), 253);
     let services = { services: [], error: null };
@@ -537,7 +541,7 @@ function createEcosystemIntelligenceService({ base, db, ftp, settings, secrets, 
     const essential = services.services?.find(service => service.port === 9021);
     if (host && essential && !essential.reachable) push('elfldr-offline', 'warning', 'ELF Loader niet bereikbaar', 'Start de ELF Loader op poort 9021; meerdere payload- en homebrewfuncties hangen hiervan af.', { tab: 'components' });
     const optionalOffline = (services.services || []).filter(service => !service.reachable && service.port !== 9021);
-    if (host && optionalOffline.length) push('optional-services', 'info', `${optionalOffline.length} optionele diensten offline`, optionalOffline.map(item => `${item.label} (${item.port})`).join(', '), { tab: 'overview' }, optionalOffline.map(item => item.port));
+    if (host && optionalOffline.length) push('optional-services', 'info', `${optionalOffline.length} optionele diensten offline`, optionalOffline.map(item => item.label).join(', '), { tab: 'overview' }, optionalOffline.map(item => item.port));
     if (host && services.services?.find(service => service.port === 8084)?.reachable && consolePayloads.error) push('payload-manager-api', 'warning', 'Payload Manager API reageert niet correct', consolePayloads.error, { page: 'jailbreak' });
 
     const inventory = componentInventory();
@@ -570,7 +574,7 @@ function createEcosystemIntelligenceService({ base, db, ftp, settings, secrets, 
     if (!capabilities?.features?.https?.configured) push('https-origin', 'info', 'Publieke HTTPS-origin niet als geconfigureerd gemeld', 'Controleer CHIMERA_PUBLIC_ORIGIN wanneer secure-contextfuncties niet werken.', { page: 'settings' });
 
     alerts.sort((a, b) => (SEVERITY_WEIGHT[b.severity] || 0) - (SEVERITY_WEIGHT[a.severity] || 0));
-    const penalty = alerts.reduce((sum, alert) => sum + (SEVERITY_WEIGHT[alert.severity] || 0), 0);
+    const penalty = alerts.filter(alert => alert.scope === 'console').reduce((sum, alert) => sum + (SEVERITY_WEIGHT[alert.severity] || 0), 0);
     const score = host ? Math.max(0, Math.min(100, 100 - penalty)) : null;
     const grade = !host ? 'not-configured' : score >= 90 ? 'excellent' : score >= 75 ? 'good' : score >= 55 ? 'attention' : 'critical';
     const report = { schema: 1, id: crypto.randomUUID(), generatedAt: Date.now(), score, grade, state: grade, hostConfigured: Boolean(host), services, inventory: inventory.stats, consolePayloads: { online: consolePayloads.online, checkedAt: consolePayloads.checkedAt, version: consolePayloads.version, installed: consolePayloads.payloads?.length || 0, autoload: consolePayloads.autoload?.length || 0, sources: consolePayloads.sources?.length || 0, repositoryTotal: consolePayloads.repositoryTotal || 0 }, library: { games: games.length, missingMetadata: missingMetadata.length, withoutBackup: withoutBackup.length }, payloads: payload.stats || {}, plugins: { total: pluginData.items?.length || 0, conflicts: conflicts.length }, saves: { snapshots: saves.length }, recovery, alerts };

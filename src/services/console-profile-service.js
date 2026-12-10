@@ -1,8 +1,10 @@
 'use strict';
+const { L } = require('../core/localized-message');
 
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { consolePorts } = require('./console-connection-service');
 
 const SCHEMA = 1;
 const MAX_PROFILES = 8;
@@ -25,13 +27,13 @@ function safeText(value, limit = 120) {
 
 function validHost(value) {
   const host = safeText(value, 253);
-  if (host && /[\s\0/]/.test(host)) throw new Error('Ongeldig consoleadres.');
+  if (host && /[\s\0/]/.test(host)) throw new Error(L('Invalid console address.', 'Ongeldig consoleadres.'));
   return host;
 }
 
 function port(value, fallback) {
   const parsed = Number(value == null || value === '' ? fallback : value);
-  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) throw new Error('Ongeldige consolepoort.');
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) throw new Error(L('Invalid console port.', 'Ongeldige consolepoort.'));
   return parsed;
 }
 
@@ -75,7 +77,6 @@ function createConsoleProfileService({ settings, secrets, now = () => Date.now()
     if (!state || Number(state.schema) !== SCHEMA || !Array.isArray(state.profiles) || !state.profiles.length) {
       state = initialState();
       settings.set('consoleProfiles.state', state);
-      migrateLegacySecrets(state.activeId);
     }
     if (!state.profiles.some(item => item.id === state.activeId)) {
       state.activeId = state.profiles[0].id;
@@ -93,6 +94,12 @@ function createConsoleProfileService({ settings, secrets, now = () => Date.now()
       return { ...profile, ports, identity };
     });
     if (normalized) settings.set('consoleProfiles.state', state);
+    if (!state.legacySecretsMigration) {
+      const owner = state.profiles.length === 1 ? state.profiles[0].id : null;
+      if (owner) migrateLegacySecrets(owner);
+      state.legacySecretsMigration = { ownerProfileId: owner, status: owner ? 'migrated' : 'ambiguous-preserved', completedAt: now() };
+      settings.set('consoleProfiles.state', state);
+    }
     return JSON.parse(JSON.stringify(state));
   }
 
@@ -110,11 +117,22 @@ function createConsoleProfileService({ settings, secrets, now = () => Date.now()
   }
 
   function activeId() { return read().activeId; }
+  function context() { const state = read(); return { id: state.activeId, revision: Number(state.selectionRevision) || 0 }; }
+  function storedContext() {
+    const state = settings.get('consoleProfiles.state', null);
+    return state?.profiles?.some?.(profile => profile.id === state.activeId)
+      ? { id: state.activeId, revision: Number(state.selectionRevision) || 0 } : null;
+  }
+  function assertContext(expected) {
+    const actual = context();
+    if (!expected || expected.id !== actual.id || expected.revision !== actual.revision)
+      throw Object.assign(new Error(L('The console profile changed. Reload its settings before trying again.', 'Het consoleprofiel is gewijzigd. Laad de instellingen opnieuw voordat je verdergaat.')), { code: 'CONSOLE_PROFILE_CONTEXT_STALE' });
+  }
 
   function getSecret(binding) {
     if (!SECRET_BINDINGS[binding]) throw new Error('Onbekende console-secretbinding.');
     const scoped = secretKey(activeId(), binding);
-    return secrets.has(scoped) ? secrets.get(scoped) : secrets.get(SECRET_BINDINGS[binding]);
+    return secrets.has(scoped) ? secrets.get(scoped) : '';
   }
 
   function setSecret(binding, value) {
@@ -123,17 +141,38 @@ function createConsoleProfileService({ settings, secrets, now = () => Date.now()
     return Boolean(value);
   }
 
+  function ftpTarget() {
+    const state = read();
+    const profile = state.profiles.find(item => item.id === state.activeId);
+    const preferred = settings.get('ftp.port', null) == null ? profile.ftpPorts?.[0] : profile.ports.ftp;
+    const ports = consolePorts({ get: key => key === 'ftp.port' ? preferred : profile.ftpPorts });
+    return {
+      context: { id: profile.id, revision: Number(state.selectionRevision) || 0 },
+      host: profile.host, port: ports[0], ports, user: profile.ftpUser,
+      password: secrets.get(secretKey(profile.id, 'ftpPassword')),
+    };
+  }
+
+  function recordFtpPort(expected, connectedPort) {
+    assertContext(expected);
+    const state = read();
+    const profile = state.profiles.find(item => item.id === state.activeId);
+    profile.ports.ftp = port(connectedPort, 21);
+    settings.set('ftp.port', String(profile.ports.ftp));
+    write(state);
+  }
+
   function publicProfile(profile, active) {
     return {
       ...profile,
       active,
-      secrets: Object.fromEntries(Object.keys(SECRET_BINDINGS).map(binding => [binding, secrets.has(secretKey(profile.id, binding)) || (active && secrets.has(SECRET_BINDINGS[binding]))])),
+      secrets: Object.fromEntries(Object.keys(SECRET_BINDINGS).map(binding => [binding, secrets.has(secretKey(profile.id, binding))])),
     };
   }
 
   function list() {
     const state = read();
-    return { schema: SCHEMA, activeId: state.activeId, profiles: state.profiles.map(item => publicProfile(item, item.id === state.activeId)), maxProfiles: MAX_PROFILES };
+    return { schema: SCHEMA, activeId: state.activeId, context: context(), profiles: state.profiles.map(item => publicProfile(item, item.id === state.activeId)), maxProfiles: MAX_PROFILES };
   }
 
   function syncActiveFromLegacy() {
@@ -183,11 +222,12 @@ function createConsoleProfileService({ settings, secrets, now = () => Date.now()
     const state = read();
     const requestedId = safeText(input.id, 64);
     const index = requestedId ? state.profiles.findIndex(item => item.id === requestedId) : -1;
-    if (requestedId && index < 0) throw new Error('Consoleprofiel niet gevonden.');
-    if (index < 0 && state.profiles.length >= MAX_PROFILES) throw new Error(`Maximaal ${MAX_PROFILES} consoleprofielen.`);
+    if (requestedId && index < 0) throw new Error(L('Console profile not found.', 'Consoleprofiel niet gevonden.'));
+    if (index < 0 && state.profiles.length >= MAX_PROFILES) throw new Error(L(`At most ${MAX_PROFILES} console profiles.`, `Maximaal ${MAX_PROFILES} consoleprofielen.`));
     const profile = sanitizeProfile(input, index >= 0 ? state.profiles[index] : {});
     if (index >= 0) state.profiles[index] = profile; else state.profiles.push(profile);
     if (input.makeActive === true || !state.activeId) state.activeId = profile.id;
+    if (state.activeId === profile.id) state.selectionRevision = (Number(state.selectionRevision) || 0) + 1;
     write(state);
     if (state.activeId === profile.id) apply(profile);
     return list();
@@ -196,21 +236,21 @@ function createConsoleProfileService({ settings, secrets, now = () => Date.now()
   function activate(id) {
     const state = read();
     const profile = state.profiles.find(item => item.id === String(id || ''));
-    if (!profile) throw new Error('Consoleprofiel niet gevonden.');
+    if (!profile) throw new Error(L('Console profile not found.', 'Consoleprofiel niet gevonden.'));
     state.activeId = profile.id;
+    state.selectionRevision = (Number(state.selectionRevision) || 0) + 1;
     write(state);
-    migrateLegacySecrets(profile.id);
     apply(profile);
     return { ...list(), requiresReconnect: true, automaticConnectionStarted: false };
   }
 
   function remove(id) {
     const state = read();
-    if (state.profiles.length <= 1) throw new Error('Het laatste consoleprofiel kan niet worden verwijderd.');
-    if (state.activeId === String(id || '')) throw new Error('Activeer eerst een ander consoleprofiel.');
+    if (state.profiles.length <= 1) throw new Error(L('The last console profile cannot be removed.', 'Het laatste consoleprofiel kan niet worden verwijderd.'));
+    if (state.activeId === String(id || '')) throw new Error(L('Activate another console profile first.', 'Activeer eerst een ander consoleprofiel.'));
     const before = state.profiles.length;
     state.profiles = state.profiles.filter(item => item.id !== String(id || ''));
-    if (state.profiles.length === before) throw new Error('Consoleprofiel niet gevonden.');
+    if (state.profiles.length === before) throw new Error(L('Console profile not found.', 'Consoleprofiel niet gevonden.'));
     write(state);
     for (const binding of Object.keys(SECRET_BINDINGS)) secrets.set(secretKey(String(id || ''), binding), '');
     return list();
@@ -265,7 +305,7 @@ function createConsoleProfileService({ settings, secrets, now = () => Date.now()
   }
 
   read();
-  return { list, save, activate, remove, comparison, identity, syncActiveFromLegacy, activeId, getSecret, setSecret, storageTopology, secretKey };
+  return { list, save, activate, remove, comparison, identity, syncActiveFromLegacy, activeId, context, storedContext, assertContext, getSecret, setSecret, ftpTarget, recordFtpPort, storageTopology, secretKey };
 }
 
 module.exports = { createConsoleProfileService, PORT_FIELDS, SECRET_BINDINGS, SCHEMA, MAX_PROFILES };

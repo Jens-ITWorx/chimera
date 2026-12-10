@@ -10,7 +10,7 @@ const root = path.resolve(__dirname, '../..');
 test('A-060 applies deep Settings focus before revealing the destination page', () => {
   const source = fs.readFileSync(path.join(root, 'renderer/modules/navigation.js'), 'utf8');
   const focus = source.indexOf('applyRouteFocus(route);', source.indexOf('async function navigate'));
-  const reveal = source.indexOf('activatePage(route.page);', source.indexOf('async function navigate'));
+  const reveal = source.indexOf('activatePage(serverRequired ? null : route.page);', source.indexOf('async function navigate'));
   assert.ok(focus >= 0 && reveal >= 0 && focus < reveal, 'route focus must be applied before page activation');
   assert.match(source, /applyReliabilityFocus\(route\.focus\)/);
   assert.match(source, /loadOperationsReliability\(\{ focus: route\.focus \}\)/);

@@ -47,6 +47,7 @@ function installRegistryMocks(rootDir) {
   });
   mockModule(path.resolve(rootDir, 'src/hashing.js'), {
     hashFile: async () => Buffer.from('fake-hash'),
+    configureHashStore: () => {},
   });
   mockModule(path.resolve(rootDir, 'src/services/elf-arsenal-client.js'), {
     createElfArsenalClient: () => ({}),
@@ -153,16 +154,17 @@ function installRegistryMocks(rootDir) {
       listRemoteSources: () => [],
       classification: {},
       downloads: () => [],
+      overview: () => ({}),
     }),
   });
   mockModule(path.resolve(rootDir, 'src/services/ecosystem-intelligence-service.js'), {
-    createEcosystemIntelligenceService: () => ({ latestHealth: () => ({}) }),
+    createEcosystemIntelligenceService: () => ({ latestHealth: () => ({}), componentInventory: () => ({}) }),
   });
   mockModule(path.resolve(rootDir, 'src/services/game-update-service.js'), {
     createGameUpdateService: () => ({}),
   });
   mockModule(path.resolve(rootDir, 'src/services/ps5debug-readonly-client.js'), {
-    createPs5DebugReadonlyClient: () => ({}),
+    createPs5DebugReadonlyClient: () => ({ query: async () => ({}) }),
   });
   mockModule(path.resolve(rootDir, 'src/services/remote-play-service.js'), {
     createRemotePlayService: () => ({}),
@@ -186,6 +188,12 @@ function installRegistryMocks(rootDir) {
       const secrets = new Map();
       return {
         activeId: () => 'console-1',
+        context: () => ({ id: 'console-1', revision: 0 }),
+        ftpTarget: () => ({
+          context: { id: 'console-1', revision: 0 }, host: 'PS5.test', port: 1337, ports: [1337, 2121, 21],
+          user: 'fixture', password: secrets.get('ftpPassword') || '',
+        }),
+        assertContext: expected => assert.deepEqual(expected, { id: 'console-1', revision: 0 }),
         getSecret: key => secrets.get(String(key)),
         setSecret: (key, value) => { secrets.set(String(key), value); },
         syncActiveFromLegacy: () => {},
@@ -244,7 +252,11 @@ function installRegistryMocks(rootDir) {
         seed: () => ({ count: 0 }),
         snapshot: () => ({}),
       },
-      payloadManager: {},
+      payloadManager: {
+        probe: async () => ({}),
+        request: async () => ({}),
+        launchPreflight: async () => ({}),
+      },
       cheatsSync: async () => ({}),
     }),
   });
@@ -297,11 +309,12 @@ function createDbWithTracking() {
   const db = new Proxy({
     __updates: updates,
     updateGame: (gameId, fields) => {
+      if (!games.has(String(gameId))) throw new Error(`Unknown game ${gameId}: nothing was updated.`);
       updates.push({ gameId, fields });
-      const current = games.get(String(gameId)) || { game_id: String(gameId), ftp_path: '' };
-      games.set(String(gameId), { ...current, ...fields });
+      games.set(String(gameId), { ...games.get(String(gameId)), ...fields });
     },
     getGame: gameId => games.get(String(gameId)) || null,
+    getConsoleLocation: gameId => games.get(String(gameId))?.ftp_path || null,
     upsertGame: game => { if (game?.game_id) games.set(String(game.game_id), { ...(games.get(String(game.game_id)) || {}), ...game }); },
     setGamePorked: () => {},
     listBackporkFolders: () => [],
@@ -404,6 +417,56 @@ test('Backpork queue completion writes ftp_path but never flips installed', asyn
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
       activeTransferState = null;
+    }
+  });
+});
+
+test('ftp:connect answers fast with 503 when no PS5 port is reachable', async () => {
+  await withMockedRegistry(async (createRegistry) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chimera-ftp-probe-'));
+    try {
+      const probed = [];
+      let connects = 0;
+      const ftp = {
+        isConnected: () => false, hasCredentials: () => true,
+        probePort: async (host, port) => { probed.push(`${host}:${port}`); return false; },
+        connect: async () => { connects += 1; },
+      };
+      const registry = createRegistry({
+        db: createDbWithTracking().db, ftp, settings: { get: () => '', set: () => {} }, secrets: { get: () => '', has: () => false },
+        paths: { root, cache: root, backups: root, tmp: root, config: root }, logger: { info() {}, warn() {}, error() {}, audit() {} },
+        capabilities: { features: {} }, broadcast: () => {}, appRoot: root,
+      });
+      await assert.rejects(registry.commands.get('ftp:connect').handler({ host: 'ps5.test', ports: ['1337', '2121', 'x'] }),
+        error => error.statusCode === 503 && error.code === 'UNAVAILABLE' && /ps5\.test/.test(error.message));
+      assert.deepEqual(probed, ['ps5.test:1337', 'ps5.test:2121']);
+      assert.equal(connects, 0, 'no slow FTP attempt when every port is closed');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+test('ftp:connect still tries FTP when a port answers', async () => {
+  await withMockedRegistry(async (createRegistry) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chimera-ftp-probe-'));
+    try {
+      const attempts = [];
+      const ftp = {
+        isConnected: () => false, hasCredentials: () => true,
+        probePort: async (_host, port) => port === 2121,
+        connect: async ({ port }) => { attempts.push(port); },
+      };
+      const registry = createRegistry({
+        db: createDbWithTracking().db, ftp, settings: { get: () => '', set: () => {} }, secrets: { get: () => '', has: () => false },
+        paths: { root, cache: root, backups: root, tmp: root, config: root }, logger: { info() {}, warn() {}, error() {}, audit() {} },
+        capabilities: { features: {} }, broadcast: () => {}, appRoot: root,
+      });
+      const result = await registry.commands.get('ftp:connect').handler({ host: 'ps5.test', ports: ['1337', '2121'] });
+      assert.equal(result.success, true);
+      assert.deepEqual(attempts, [2121], 'only ports that answered are tried');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 });

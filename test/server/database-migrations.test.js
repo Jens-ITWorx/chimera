@@ -8,7 +8,7 @@ const path = require('path');
 const initSqlJs = require('sql.js');
 const database = require('../../src/database');
 
-const EXPECTED_MIGRATION_VERSIONS = Array.from({ length: 20 }, (_, index) => index + 1);
+const EXPECTED_MIGRATION_VERSIONS = Array.from({ length: 33 }, (_, index) => index + 1);
 
 function withTempDatabase(fn, { root = null } = {}) {
   const base = root || fs.mkdtempSync(path.join(os.tmpdir(), 'chimera-db-migrations-'));
@@ -479,6 +479,9 @@ test('legacy migration reports row counts and supports rollback', async () => {
     assert.equal(payload.migration, '0004-migrate-legacy-games-to-v3');
     assert.equal(payload.legacyGames, 1);
 
+    // Rewind the fixture explicitly: the successful run is already durable on disk.
+    database.close();
+    fs.writeFileSync(dbPath, Buffer.from(buffer));
     database.setTestMigrationFailureVersion(4);
     await assert.rejects(() => database.initialize(), /Test-gedwongen migratiefout voor versie 4/);
     const rowsAfterFailure = database.runQuery('SELECT version, status FROM schema_migrations ORDER BY version');
@@ -493,4 +496,154 @@ test('legacy migration reports row counts and supports rollback', async () => {
     assert.equal(rowsAfterRetry[3].version, 4);
     assert.equal(database.getGame('CUSA12345').title, 'Report Game');
   }, { root });
+});
+
+test('foreign keys stay enforced after the database is exported or restored', async () => {
+  await withTempDatabase(async () => {
+    await database.initialize();
+    // initialize() schedules a debounced save, which exports the database.
+    await database.settleBackgroundWrites();
+    assert.equal(database.foreignKeysEnabled(), true);
+    // sql.js export() reopens the connection; Chimera must re-apply its connection pragmas.
+    const snapshot = database.exportDatabaseBuffer();
+    assert.equal(database.foreignKeysEnabled(), true);
+    database.restoreDatabaseBuffer(snapshot);
+    assert.equal(database.foreignKeysEnabled(), true);
+  });
+});
+
+test('the database is never exported from inside an open transaction', async () => {
+  await withTempDatabase(async () => {
+    await database.initialize();
+    assert.throws(() => database.runInTransaction(() => database.exportDatabaseBuffer()), /transaction/i);
+    assert.equal(database.foreignKeysEnabled(), true);
+  });
+});
+
+test('only copies that were not observed as gone count as backed up', async () => {
+  await withTempDatabase(async () => {
+    await database.initialize();
+    const SQL = await initSqlJs();
+    const seeded = new SQL.Database(database.exportDatabaseBuffer());
+    seeded.run(`INSERT INTO titles (platform, title_id, name, sort_name, region) VALUES ('ps5', 'PPSA00001', 'Kept', 'Kept', 'EU'), ('ps5', 'PPSA00002', 'Deleted', 'Deleted', 'EU')`);
+    const [kept, deleted] = seeded.exec("SELECT id FROM titles ORDER BY title_id")[0].values.map(row => row[0]);
+    seeded.run(`INSERT INTO storage_devices (scope, stable_fingerprint, display_name, device_type) VALUES ('server', 'backup-disk', 'Backup disk', 'internal')`);
+    const deviceId = seeded.exec('SELECT id FROM storage_devices')[0].values[0][0];
+    seeded.run(`INSERT INTO storage_volumes (device_id, stable_volume_key, mount_path) VALUES (${deviceId}, 'backup-vol', '/games/ps5')`);
+    const volumeId = seeded.exec('SELECT id FROM storage_volumes')[0].values[0][0];
+    seeded.run(`INSERT INTO local_copies (title_id, volume_id, relative_path, copy_type, availability_state) VALUES
+      (${kept}, ${volumeId}, 'kept', 'folder', 'available'),
+      (${kept}, ${volumeId}, 'kept-old', 'folder', 'stale'),
+      (${deleted}, ${volumeId}, 'deleted', 'folder', 'missing')`);
+    const viewCount = (view, id) => seeded.exec(`SELECT local_copy_count FROM ${view} WHERE title_id = ${id}`)[0].values[0][0];
+    assert.equal(viewCount('v_title_availability', kept), 1);
+    assert.equal(viewCount('v_title_availability', deleted), 0);
+    assert.equal(viewCount('v_protection_health', kept), 1);
+    assert.equal(viewCount('v_protection_health', deleted), 0);
+    database.restoreDatabaseBuffer(seeded.export());
+    const stats = database.getStats();
+    assert.equal(stats.backedUp, 1);
+    assert.equal(stats.totalBackups, 1);
+  });
+});
+
+test('internal scan queries are not limited by the interactive 2,000-row cap', async () => {
+  await withTempDatabase(async () => {
+    await database.initialize();
+    const sql = 'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2500) SELECT i FROM n';
+    assert.throws(() => database.runQuery(sql), /2000|2.000|2,000/);
+    assert.equal(database.runInternalQuery(sql).length, 2500);
+    assert.throws(() => database.runInternalQuery('DELETE FROM titles'), /read-only|alleen-lezen|SELECT/i);
+  });
+});
+
+test('a long bulk update still flushes other writes to disk periodically', async t => {
+  await withTempDatabase(async () => {
+    await database.initialize();
+    await database.settleBackgroundWrites();
+    database.setBulkFlushIntervalMs(200);
+    database.beginBulkUpdate();
+    try {
+      const before = fs.readFileSync(database.databaseFilePath());
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      try {
+        database.runMutatingSqlWithParams("INSERT INTO titles (platform, title_id, name, sort_name) VALUES ('ps5', 'PPSA07777', 'Flush', 'Flush')");
+        assert.deepEqual(fs.readFileSync(database.databaseFilePath()), before, 'the pending batch has not been flushed');
+        t.mock.timers.tick(200);
+      } finally {
+        t.mock.timers.reset();
+      }
+      await database.settleBackgroundWrites();
+      assert.notDeepEqual(fs.readFileSync(database.databaseFilePath()), before, 'the write reached disk while the bulk update was still open');
+    } finally {
+      database.endBulkUpdate();
+      database.setBulkFlushIntervalMs(null);
+    }
+  });
+});
+
+test('removing a game from the console marks the scanner-recorded install absent', async () => {
+  await withTempDatabase(async () => {
+    await database.initialize();
+    database.runMutatingSqlWithParams("INSERT INTO titles (platform, title_id, name, sort_name) VALUES ('ps5', 'PPSA05555', 'Removed', 'Removed')");
+    const titleId = Number(database.runQuery('SELECT last_insert_rowid() AS id')[0].id);
+    // The console scan reconciler keys installs as legacy:<normalized ftp path>.
+    database.runMutatingSqlWithParams("INSERT INTO storage_devices (scope, stable_fingerprint, display_name, device_type) VALUES ('console', 'ext0', 'Extended', 'usb')");
+    const deviceId = Number(database.runQuery('SELECT last_insert_rowid() AS id')[0].id);
+    database.runMutatingSqlWithParams(`INSERT INTO storage_volumes (device_id, stable_volume_key, mount_path) VALUES (${deviceId}, 'ext0-vol', '/mnt/ext0')`);
+    const volumeId = Number(database.runQuery('SELECT last_insert_rowid() AS id')[0].id);
+    database.runMutatingSqlWithParams(`INSERT INTO console_installs (title_id, console_profile_id, volume_id, remote_location_key, install_state) VALUES (${titleId}, 'console-A', ${volumeId}, 'legacy:/mnt/ext0/user/app/PPSA05555', 'observed')`);
+    database.markConsoleInstallAbsent('PPSA05555', '/mnt/ext0/user/app/PPSA05555/');
+    assert.equal(database.runQuery(`SELECT install_state FROM console_installs WHERE title_id = ${titleId}`)[0].install_state, 'absent');
+  });
+});
+
+test('restoring a snapshot checks its schema version and migrates older snapshots', async () => {
+  await withTempDatabase(async () => {
+    await database.initialize();
+    const SQL = await initSqlJs();
+    const newer = new SQL.Database(database.exportDatabaseBuffer());
+    newer.run("INSERT INTO schema_migrations (version, checksum, description, status, applied_at) SELECT 999, checksum, 'future', 'applied', applied_at FROM schema_migrations WHERE version = 1");
+    assert.throws(() => database.restoreDatabaseBuffer(newer.export()), /newer Chimera/i);
+
+    const older = new SQL.Database(database.exportDatabaseBuffer());
+    older.run('DELETE FROM schema_migrations WHERE version = 22');
+    database.restoreDatabaseBuffer(older.export());
+    assert.equal(database.runQuery('SELECT MAX(version) AS v FROM schema_migrations')[0].v, 33, 'missing migrations are applied after restore');
+  });
+});
+
+test('a database restore is refused while a scan holds a bulk update open', async () => {
+  await withTempDatabase(async () => {
+    await database.initialize();
+    const snapshot = database.exportDatabaseBuffer();
+    database.beginBulkUpdate();
+    try {
+      assert.throws(() => database.restoreDatabaseBuffer(snapshot), /scan|bulk/i);
+    } finally {
+      database.endBulkUpdate();
+    }
+    assert.doesNotThrow(() => database.restoreDatabaseBuffer(snapshot));
+  });
+});
+
+test('a migration run keeps its pre-run snapshot but not one copy per migration', async () => {
+  await withTempDatabase(async () => {
+    await database.initialize();
+    const dir = path.join(path.dirname(database.databaseFilePath()), 'chimera-migrations');
+    const snapshots = fs.readdirSync(dir).filter(name => /^pre-migration-v\d{4}-.+\.db$/.test(name));
+    assert.equal(snapshots.length, 1);
+    assert.match(snapshots[0], /^pre-migration-v0001-/);
+  });
+});
+
+test('saving a compatibility snapshot schedules a database flush', async () => {
+  await withTempDatabase(async () => {
+    await database.initialize();
+    await database.settleBackgroundWrites();
+    const flushed = fs.readFileSync(database.databaseFilePath());
+    database.saveCompatibilitySnapshot({ providerId: 'test-provider', revision: 'r1', sourceUrl: 'https://example.test/compat.json', evidenceSha256: 'a'.repeat(64), fetchedAt: Date.now(), findings: [] });
+    await database.settleBackgroundWrites();
+    assert.ok(!fs.readFileSync(database.databaseFilePath()).equals(flushed));
+  });
 });

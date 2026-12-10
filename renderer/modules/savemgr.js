@@ -1,18 +1,16 @@
-﻿// ── Local Save Manager (native GarlicMgr UI) ────────────────────────────────
-
-// ── State ───────────────────────────────────────────────────────────────────
+﻿
 const smState = {
   saves: [], selectedIdx: -1, mounted: false,
   files: [], expanded: new Set(),
   busy: false, tab: 'browse',
 };
 let _smHasSuccessfulWarm = false;
+let _smSaveListRequest = 0;
 
-// ── Terminal log ─────────────────────────────────────────────────────────────
 function smLog(msg, cls) {
   const logEl = $('sm-log');
   if (!logEl) return;
-  const t = new Date().toLocaleTimeString();
+  const t = chimeraTime();
   const div = document.createElement('div');
   div.className = 'sm-ll' + (cls ? ' sm-' + cls : '');
   div.innerHTML = `<span class="sm-lt">${t}</span><span>${escHtml(msg)}</span>`;
@@ -20,7 +18,6 @@ function smLog(msg, cls) {
   logEl.scrollTop = logEl.scrollHeight;
 }
 
-// ── Confirmation modal (native browser dialogs are blocked) ─────────────────
 function smConfirm(message) {
   return new Promise(resolve => {
     const bg = document.createElement('div');
@@ -45,7 +42,6 @@ function smConfirm(message) {
   });
 }
 
-// ── Helpers ──────────────────────────────────────────────────────────────────
 function smFmtBytes(b) {
   if (!b) return '0B';
   if (b < 1024) return b + 'B';
@@ -62,46 +58,53 @@ function smShowUsbProgress(pct) {
   const fill = $('sm-usb-fill');   if (fill) fill.style.width = pct + '%';
 }
 function smHideUsbProgress() { const bar = $('sm-usb-progress'); if (bar) bar.hidden = true; }
-function smShowUploadProgress(pct, loaded, total) {
-  const bar = $('sm-upload-progress'); if (bar) bar.hidden = false;
-  const fill = $('sm-upload-fill');   if (fill) fill.style.width = pct + '%';
-  const txt  = $('sm-upload-text');   if (txt) txt.textContent = `${smFmtBytes(loaded)} / ${smFmtBytes(total)} (${pct}%)`;
-}
 function smHideUploadProgress() { const bar = $('sm-upload-progress'); if (bar) bar.hidden = true; }
 
-// ── Load / reload saves ──────────────────────────────────────────────────────
 async function loadSaveMgr(options = {}) {
   const background = !!options.background;
   const s = await window.pork.getSettings();
   const ip   = s.ftpHost || '';
   const port = s.savemgrPort || 8082;
-  $('sm-ip-display').textContent = ip || '(not set — configure FTP Settings)';
+  $('sm-ip-display').textContent = ip || '—';
+  const prerequisite = await consolePrerequisite(consolePrerequisiteHost($('sm-saves-list'), 'sm-prerequisite'), 'saves', { purpose: 'read' });
+  if (prerequisite && !prerequisite.ready) {
+    _smSaveListRequest++;
+    $('sm-saves-list').innerHTML = '';
+    $('sm-saves-status').hidden = true;
+    return;
+  }
   $('sm-port').value = port;
   const ssp = $('s-savemgr-port'); if (ssp) ssp.value = port;
   if (ip && (!background || _smHasSuccessfulWarm)) await smFetchSaves();
 }
 
 async function smFetchSaves() {
+  const request = ++_smSaveListRequest;
+  const list = $('sm-saves-list');
+  const status = $('sm-saves-status');
+  list.inert = true;
+  status.hidden = false;
+  status.textContent = window.t('common.loading');
   try {
     const d = await window.pork.savemgrRequest('/api/saves');
+    if (request !== _smSaveListRequest) return;
     smState.saves = d.saves || [];
     _smHasSuccessfulWarm = true;
     smRenderSaves();
+    list.inert = false;
+    status.hidden = smState.saves.length > 0;
+    status.textContent = status.hidden ? '' : window.t('saves.browserEmpty');
     smLog(`Loaded ${smState.saves.length} saves`, 'ok');
   } catch (e) {
-    smLog('Failed to load saves: ' + e.message, 'err');
-    smLog('Start the session only when needed with “Start session”.');
-    smState.saves = [];
-    smRenderSaves();
+    if (request !== _smSaveListRequest) return;
+    const message = window.t('saves.loadFailed') + friendlyMessage(e.message);
+    status.textContent = message;
+    smLog(message, 'err');
   }
 }
 
 function smRenderSaves() {
   const el = $('sm-saves-list');
-  if (!smState.saves.length) {
-    el.innerHTML = '<div class="sm-empty-list">No saves found</div>';
-    return;
-  }
   el.innerHTML = smState.saves.map((s, i) =>
     `<div class="sm-save-item${i === smState.selectedIdx ? ' active' : ''}" data-idx="${i}">
       <div class="sm-save-tid">${escHtml(s.title_id)}</div>
@@ -140,7 +143,7 @@ async function smMount(idx) {
     smLoadIcon();
     smRenderFileTree();
     smLog(`Mounted ${[d.title_id, d.save_title, d.account_id ? '['+d.account_id+']' : ''].filter(Boolean).join(' ')}`, 'ok');
-  } catch (e) { smLog('Error: ' + e.message, 'err'); }
+  } catch (e) { smLog(window.t('common.errorPrefix', 'Error: ') + friendlyMessage(e.message), 'err'); }
   smSetBusy(false);
 }
 
@@ -153,7 +156,6 @@ async function smLoadIcon() {
   } catch (_) { $('sm-game-icon').hidden = true; }
 }
 
-// ── File tree ────────────────────────────────────────────────────────────────
 function smRenderFileTree() {
   const tree = $('sm-filetree');
   tree.hidden = false;
@@ -195,7 +197,6 @@ function smRenderFileTree() {
   smSetupDropZone(tree, smHandleFileDrop);
 }
 
-// ── Context menu ─────────────────────────────────────────────────────────────
 document.addEventListener('click', () => { const m = $('sm-ctx-menu'); if (m) m.remove(); });
 
 function smShowCtxMenu(e, fname) {
@@ -218,13 +219,12 @@ function smShowCtxMenu(e, fname) {
   }));
 }
 
-// ── File operations ──────────────────────────────────────────────────────────
 async function smDownloadFile(fname) {
   smLog(`Downloading ${fname}...`);
   try {
     await window.pork.savemgrDownload(`/api/download_file?name=${encodeURIComponent(fname)}`, fname.split('/').pop());
     smLog(`Downloaded ${fname.split('/').pop()}`, 'ok');
-  } catch (e) { smLog('Error: ' + e.message, 'err'); }
+  } catch (e) { smLog(window.t('common.errorPrefix', 'Error: ') + friendlyMessage(e.message), 'err'); }
 }
 
 function smPickUploadFile() {
@@ -242,7 +242,7 @@ async function smDeleteFile(fname) {
     if (d.error) throw new Error(d.error);
     smLog(`Deleted ${fname}`, 'ok');
     await smRefreshFiles();
-  } catch (e) { smLog('Error: ' + e.message, 'err'); }
+  } catch (e) { smLog(window.t('common.errorPrefix', 'Error: ') + friendlyMessage(e.message), 'err'); }
 }
 
 async function smRefreshFiles() {
@@ -278,12 +278,11 @@ async function smHandleFileDrop(files) {
       }
     }
     await smRefreshFiles();
-  } catch (e) { smLog('Error: ' + e.message, 'err'); }
+  } catch (e) { smLog(window.t('common.errorPrefix', 'Error: ') + friendlyMessage(e.message), 'err'); }
   smSetBusy(false);
   smHideUploadProgress();
 }
 
-// ── Browse actions ────────────────────────────────────────────────────────────
 async function smDownloadZip() {
   if (smState.busy) return; smSetBusy(true);
   const s = smState.saves[smState.selectedIdx];
@@ -292,7 +291,7 @@ async function smDownloadZip() {
   try {
     await window.pork.savemgrDownload('/api/download', filename);
     smLog(`Downloaded ${filename}`, 'ok');
-  } catch (e) { smLog('Error: ' + e.message, 'err'); }
+  } catch (e) { smLog(window.t('common.errorPrefix', 'Error: ') + friendlyMessage(e.message), 'err'); }
   smSetBusy(false);
 }
 
@@ -308,7 +307,7 @@ async function smDownloadEncrypted() {
     smRenderSaves();
     $('sm-save-header').hidden = true; $('sm-filetree').hidden = true; $('sm-empty-state').hidden = false;
     smLog('Downloaded encrypted save', 'ok');
-  } catch (e) { smLog('Error: ' + e.message, 'err'); }
+  } catch (e) { smLog(window.t('common.errorPrefix', 'Error: ') + friendlyMessage(e.message), 'err'); }
   smSetBusy(false);
 }
 
@@ -321,7 +320,7 @@ async function smDumpToUsb() {
     window.pork.off('savemgr:usb-progress');
     smHideUsbProgress();
     smLog(result.path ? `Dumped to ${result.path} (${smFmtBytes(result.size)})` : 'Dump complete', 'ok');
-  } catch (e) { window.pork.off('savemgr:usb-progress'); smHideUsbProgress(); smLog('Error: ' + e.message, 'err'); }
+  } catch (e) { window.pork.off('savemgr:usb-progress'); smHideUsbProgress(); smLog(window.t('common.errorPrefix', 'Error: ') + friendlyMessage(e.message), 'err'); }
   smSetBusy(false);
 }
 
@@ -333,11 +332,10 @@ async function smUnmount() {
     smRenderSaves();
     $('sm-save-header').hidden = true; $('sm-filetree').hidden = true; $('sm-empty-state').hidden = false;
     smLog('Unmounted', 'ok');
-  } catch (e) { smLog('Error: ' + e.message, 'err'); }
+  } catch (e) { smLog(window.t('common.errorPrefix', 'Error: ') + friendlyMessage(e.message), 'err'); }
   smSetBusy(false);
 }
 
-// ── Sub-tab switching ─────────────────────────────────────────────────────────
 function smSwitchTab(tab) {
   smState.tab = tab;
   document.querySelectorAll('.sm-tab').forEach(btn =>
@@ -349,7 +347,6 @@ function smSwitchTab(tab) {
   if (tab === 'browse') smFetchSaves();
 }
 
-// ── Decrypt drop ──────────────────────────────────────────────────────────────
 async function smHandleDecryptDrop(files) {
   const file = files[0]; if (!file || smState.busy) return;
   smSetBusy(true);
@@ -360,11 +357,10 @@ async function smHandleDecryptDrop(files) {
     const r = await window.pork.savemgrDecrypt(buf, filename);
     if (r.canceled) smLog('Cancelled');
     else smLog(`Decrypted → ${filename} (${smFmtBytes(r.size)})`, 'ok');
-  } catch (e) { smLog('Error: ' + e.message, 'err'); }
+  } catch (e) { smLog(window.t('common.errorPrefix', 'Error: ') + friendlyMessage(e.message), 'err'); }
   smSetBusy(false);
 }
 
-// ── Encrypt drop ──────────────────────────────────────────────────────────────
 async function smHandleEncryptDrop(files, folderName) {
   if (!files.length || smState.busy) return;
   const aid = $('sm-enc-aid').value.trim();
@@ -391,11 +387,10 @@ async function smHandleEncryptDrop(files, folderName) {
     const r = await window.pork.savemgrDownloadNew(name, aid);
     if (r.canceled) smLog('Cancelled');
     else smLog(`Encrypted save downloaded (${smFmtBytes(r.size)})`, 'ok');
-  } catch (e) { smLog('Error: ' + e.message, 'err'); }
+  } catch (e) { smLog(window.t('common.errorPrefix', 'Error: ') + friendlyMessage(e.message), 'err'); }
   smSetBusy(false);
 }
 
-// ── Resign drop ───────────────────────────────────────────────────────────────
 async function smHandleResignDrop(files) {
   const file = files[0]; if (!file || smState.busy) return;
   const aid = $('sm-resign-aid').value.trim();
@@ -408,11 +403,10 @@ async function smHandleResignDrop(files) {
     const r = await window.pork.savemgrResign(buf, aid, filename);
     if (r.canceled) smLog('Cancelled');
     else smLog(`Resigned → ${filename} (${smFmtBytes(r.size)})`, 'ok');
-  } catch (e) { smLog('Error: ' + e.message, 'err'); }
+  } catch (e) { smLog(window.t('common.errorPrefix', 'Error: ') + friendlyMessage(e.message), 'err'); }
   smSetBusy(false);
 }
 
-// ── Drop zone setup ───────────────────────────────────────────────────────────
 function smSetupDropZone(el, handler, folderMode) {
   el.ondragover  = e => { e.preventDefault(); el.classList.add('sm-drag-over'); };
   el.ondragleave = e => { e.preventDefault(); el.classList.remove('sm-drag-over'); };
@@ -460,7 +454,6 @@ async function smReadFolderEntries(entry, basePath) {
   });
 }
 
-// ── Event wiring (run once on startup) ───────────────────────────────────────
 (function smInitEvents() {
   document.querySelectorAll('.sm-tab').forEach(btn =>
     btn.addEventListener('click', () => smSwitchTab(btn.dataset.smTab))
@@ -473,15 +466,15 @@ async function smReadFolderEntries(entry, basePath) {
     const port = parseInt($('sm-port').value) || 8082;
     if (!ip) { showToast('PS5 IP not set. Configure FTP Settings first.', 'error'); return; }
     button.disabled = true;
-    await window.pork.setSettings({ savemgrPort: port });
-    smLog('Starting Garlic Save Manager explicitly through PS5 Payload Manager…');
     try {
-      await window.pork.savemgrStart();
-      smLog('Garlic Save Manager started', 'ok');
+      await window.pork.setSettings({ savemgrPort: port });
+      smLog(window.t('garlic.savemgr.starting', 'Starting Garlic Save Manager through the Payload Manager on your PS5…'));
+      await requireServerCommand('savemgrStart')();
+      smLog(window.t('garlic.savemgr.started', 'Garlic Save Manager started'), 'ok');
       showToast('Save Manager session started.', 'ok');
       await smFetchSaves();
     } catch (error) {
-      smLog('Start failed: ' + error.message, 'err');
+      smLog(window.t('saves.startFailed', 'Start failed: ') + friendlyMessage(error.message), 'err');
       showToast(`Save Manager failed to start: ${error.message}`, 'error');
     } finally {
       button.disabled = false;
@@ -521,7 +514,6 @@ async function smReadFolderEntries(entry, basePath) {
   smSetupDropZone($('sm-encrypt-drop'), (f, n) => smHandleEncryptDrop(f, n), true);
   smSetupDropZone($('sm-resign-drop'),  smHandleResignDrop,  false);
 
-  // Drag-drop onto the right panel (file browser)
   const rp = $('sm-right-pane');
   rp.ondragover  = e => { e.preventDefault(); if (smState.mounted) rp.classList.add('sm-drag-over'); };
   rp.ondragleave = e => { e.preventDefault(); rp.classList.remove('sm-drag-over'); };
@@ -532,22 +524,15 @@ async function smReadFolderEntries(entry, basePath) {
 
   $('btn-sm-push-payload').addEventListener('click', async () => {
     const confirmation = 'INSTALLEER GARLIC AUTOLOAD';
-    const entered = await showPrompt(
-      `Deze actie schrijft garlic-savemgr.elf en autoload.txt naar je PS5. Typ exact ${confirmation} om door te gaan:`,
-      ''
-    );
-    if (entered !== confirmation) {
-      showToast('Installation cancelled: the confirmation phrase did not match exactly.', 'info');
-      return;
-    }
+    if (await showExactConfirmation(window.t('garlic.savemgr.autoloadConfirm', 'This puts Garlic Save Manager on your PS5 and adds it to the Startup list.'), confirmation) !== confirmation) return;
     const btn = $('btn-sm-push-payload'), st = $('sm-push-status');
-    btn.disabled = true; st.textContent = 'Installing\u2026';
+    btn.disabled = true; st.textContent = window.t('garlic.savemgr.installing', 'Installing\u2026');
     try {
       const res = await window.pork.savemgrPushPayload({ confirmation });
       st.textContent = res.appended
-        ? 'Installed \u2713 \u2014 garlic-savemgr.elf uploaded and added to autoload.txt. Restart your PS5 to apply.'
-        : 'Installed \u2713 \u2014 garlic-savemgr.elf uploaded (already in autoload.txt). Restart your PS5 to apply.';
-    } catch (e) { st.textContent = 'Error: ' + e.message; }
+        ? window.t('garlic.savemgr.installedAdded', 'Installed \u2713 \u2014 Garlic Save Manager is on your PS5 and in the Startup list. Restart your PS5 to use it.')
+        : window.t('garlic.savemgr.installedPresent', 'Installed \u2713 \u2014 Garlic Save Manager is on your PS5 (it was already in the Startup list). Restart your PS5 to use it.');
+    } catch (e) { st.textContent = window.tf('garlic.error', 'Error: {message}', { message: plainTransportError(e.message) }); }
     btn.disabled = false;
   });
 

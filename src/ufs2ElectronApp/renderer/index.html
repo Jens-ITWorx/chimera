@@ -20,18 +20,18 @@
   </div>
 
   <!-- Tabs -->
-  <div class="tabs">
-    <div class="tab active" data-tab="settings">Settings</div>
-    <div class="tab" data-tab="games">Games <span class="badge" id="games-count">0</span></div>
-    <div class="tab" data-tab="firmware">Backpork Patches <span class="badge" id="fw-count">0</span></div>
-    <div class="tab" data-tab="queue">Queue <span class="badge" id="queue-badge">0</span></div>
+  <div class="tabs" role="tablist">
+    <button class="tab active" type="button" role="tab" id="tab-settings" aria-selected="true" aria-controls="panel-settings" tabindex="0" data-tab="settings">Settings</button>
+    <button class="tab" type="button" role="tab" id="tab-games" aria-selected="false" aria-controls="panel-games" tabindex="-1" data-tab="games">Games <span class="badge" id="games-count">0</span></button>
+    <button class="tab" type="button" role="tab" id="tab-firmware" aria-selected="false" aria-controls="panel-firmware" tabindex="-1" data-tab="firmware">Backpork Patches <span class="badge" id="fw-count">0</span></button>
+    <button class="tab" type="button" role="tab" id="tab-queue" aria-selected="false" aria-controls="panel-queue" tabindex="-1" data-tab="queue">Queue <span class="badge" id="queue-badge">0</span></button>
   </div>
 
   <!-- Panels -->
   <div class="panels">
 
     <!-- ═══ SETTINGS ════════════════════════════════════════════════════════ -->
-    <div class="panel active" id="panel-settings">
+    <div class="panel active" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings">
 
       <div class="section">
         <div class="section-header"><span>UFS2Tool Executable (FFPKG mode)</span></div>
@@ -205,7 +205,7 @@
     </div>
 
     <!-- ═══ GAMES ════════════════════════════════════════════════════════════ -->
-    <div class="panel" id="panel-games">
+    <div class="panel" id="panel-games" role="tabpanel" aria-labelledby="tab-games">
       <div class="toolbar">
         <button id="games-scan" class="primary">Scan Source Folders</button>
         <button id="games-add-src">+ Add Source Folder</button>
@@ -282,7 +282,7 @@
     </div>
 
     <!-- ═══ BACKPORK PATCHES ══════════════════════════════════════════════ -->
-    <div class="panel" id="panel-firmware">
+    <div class="panel" id="panel-firmware" role="tabpanel" aria-labelledby="tab-firmware">
       <div class="toolbar">
         <button id="fw-add-root" class="primary">+ Add Root Folder</button>
         <button id="fw-add-folder">+ Add Single Patch</button>
@@ -299,7 +299,7 @@
     </div>
 
     <!-- ═══ QUEUE ════════════════════════════════════════════════════════════ -->
-    <div class="panel" id="panel-queue">
+    <div class="panel" id="panel-queue" role="tabpanel" aria-labelledby="tab-queue">
       <div class="toolbar">
         <button id="queue-go" class="success" disabled style="font-size:13px;font-weight:700;padding:6px 18px;letter-spacing:.04em;">▶ Go!!</button>
         <span id="queue-paused-hint" style="font-size:11px;color:var(--muted);">Add games then hit Go!!</span>
@@ -307,7 +307,7 @@
         <span id="queue-summary" style="color:var(--muted);font-size:12px;">No jobs.</span>
         <span class="spacer"></span>
         <button id="queue-clear-done">Clear Completed</button>
-        <button id="queue-cleanup-temp" title="Delete leftover temp folders and partial output files from failed conversions">🧹 Clean Temp</button>
+        <button id="queue-cleanup-temp" title="Remove temporary worker folders from finished jobs">🧹 Clean Temp</button>
       </div>
 
       <div id="queue-empty" class="empty" style="display:none;">

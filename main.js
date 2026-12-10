@@ -1,6 +1,15 @@
 ﻿'use strict';
+// Cache compiled modules between starts (Node 22.1+); a no-op where it is not available.
+try { require('node:module').enableCompileCache?.(); } catch (_) { /* optional */ }
+const { L } = require('./src/core/localized-message');
+const { guardedGameFolder } = require('./src/core/console-delete-guard');
+const { createAutoloaderFile } = require('./src/core/autoloader-file');
 
-const { app, BrowserWindow, ipcMain, shell, dialog, net: eNet, protocol, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, net: eNet, protocol, safeStorage, session } = require('electron');
+const { configureDesktopSmoke } = require('./src/platform/desktop-smoke');
+const smokeFtp = configureDesktopSmoke(app, session);
+// Acquire ownership before loading the settings or in-memory database image.
+if (!app.requestSingleInstanceLock()) process.exit(0);
 const { getConversionCapabilities } = require('./src/platform-capabilities');
 
 // The SteamOS/Wayland validation host repeatedly rejected Electron's GPU child
@@ -32,9 +41,12 @@ const { createPs4PkgBuilderProvider } = require('./src/services/ps4-pkg-builder-
 const { registerPs4PackageManifest } = require('./src/services/ps4-package-registration-service');
 const { createV3Repositories } = require('./src/services/v3-repositories');
 const { createPs5NativePackageService } = require('./src/services/ps5-native-package-service');
+const { createPs5FolderConversionService } = require('./src/services/ps5-folder-conversion-service');
+const { createFakelibStore } = require('./src/services/ps5-fakelib-store');
 const { createPs5ConsoleFtpProvider, createPs5ConsoleStagingService } = require('./src/services/ps5-console-staging-service');
 const { createPs5NativePkgBuilderProvider } = require('./src/services/ps5-native-pkg-builder-provider');
-const { registerPs5NativePackageManifest } = require('./src/services/ps5-native-package-registration-service');
+const { registerPs5NativePackageManifest, registerPs5NativePackageManifestAsync } = require('./src/services/ps5-native-package-registration-service');
+const { normalizePs5BuilderManifest } = require('./src/services/ps5-builder-provenance');
 const { comparePs5PackageSets } = require('./src/services/ps5-package-comparison-service');
 const { createPs5UploadProfileProvider } = require('./src/services/ps5upload-profile-provider');
 const { createPs5ProfileManagementService } = require('./src/services/ps5-profile-management-service');
@@ -55,7 +67,7 @@ const ffmpegPath  = require('ffmpeg-static');
 const { spawn }   = require('child_process');
 
 const db       = require('./src/database');
-const ftp      = require('./src/ftp');
+const ftp      = smokeFtp || require('./src/ftp');
 const prospero = require('./src/prospero');
 const cheats   = require('./src/cheats');
 const { hashFile } = require('./src/hashing');
@@ -73,12 +85,16 @@ const _registerSystemState = require('./src/ipc/system-state');
 const _registerBdjbGen     = require('./src/ipc/bdjb-generator');
 const _registerTrophyHistory = require('./src/ipc/trophy-history');
 const _registerTrophyProgression = require('./src/ipc/trophy-progression');
+const _registerNativeHomebrew = require('./src/ipc/native-homebrew');
 
 // ── Web UI server ─────────────────────────────────────────────────────────────
 const WebUIServer = require('./src/web-server');
 
 // ── Settings store (credentials persisted via electron-store) ─────────────────
 const store = new Store({ name: 'porkfolio-settings' });
+require('./src/core/retired-settings').retireSettings(store);
+// Shared service messages follow the desktop interface language (English by default).
+require('./src/core/localized-message').setMessageLanguageProvider(() => store.get('language', 'en'));
 
 const desktopSessionSecrets = new Map();
 const DESKTOP_SECRET_KEYS = Object.freeze({
@@ -111,9 +127,9 @@ function getDesktopSecret(name) {
   if (desktopSessionSecrets.has(name)) return desktopSessionSecrets.get(name);
   const encrypted = String(store.get(definition.encrypted, '') || '');
   if (!encrypted) return '';
-  if (!desktopEncryptionAvailable()) throw new Error('Beveiligde OS-opslag is niet beschikbaar; voer het secret opnieuw in voor deze sessie.');
+  if (!desktopEncryptionAvailable()) throw new Error(L('Secure OS storage is not available; enter the secret again for this session.', 'Beveiligde OS-opslag is niet beschikbaar; voer het secret opnieuw in voor deze sessie.'));
   try { return safeStorage.decryptString(Buffer.from(encrypted, 'base64')); }
-  catch (_) { throw new Error('Het opgeslagen desktopsecret kan niet veilig worden ontsleuteld. Voer het opnieuw in.'); }
+  catch (_) { throw new Error(L('The saved desktop secret cannot be decrypted safely. Enter it again.', 'Het opgeslagen desktopsecret kan niet veilig worden ontsleuteld. Voer het opnieuw in.')); }
 }
 
 function setDesktopSecret(name, value) {
@@ -142,7 +158,7 @@ function migrateDesktopSecrets() {
 }
 
 function requireExactConfirmation(input, phrase) {
-  if (!input || input.confirmation !== phrase) throw new Error(`Typ ${phrase} om deze actie te bevestigen.`);
+  if (!input || input.confirmation !== phrase) throw new Error(L(`Type ${phrase} to confirm this action.`, `Typ ${phrase} om deze actie te bevestigen.`));
 }
 
 // ── Web UI handler registry — intercept ipcMain.handle before any registrations
@@ -151,14 +167,12 @@ function requireExactConfirmation(input, phrase) {
 const webHandlers = new Map();
 const WEB_BLOCKED_CHANNELS = new Set([
   'dialog:select-folder',
+  'dialog:select-ps5-package',
   'shell:open',
   'db:export:sql',
   'db:export:csv',
-  'system-view:pick-save',
-  'system-view:write-file',
-  'system-view:append-file',
-  'system-view:delete-file',
   'trophy:history-import:browser-authenticate',
+  'ecosystem:native-bundles:download',
 ]);
 const _origIpcHandle = ipcMain.handle.bind(ipcMain);
 ipcMain.handle = (channel, handler) => {
@@ -266,10 +280,14 @@ function queueProsperoFetch(gameIds) {
 
 // ── Window ────────────────────────────────────────────────────────────────────
 let win;
-let systemViewPopup = null;
+app.on('second-instance', () => {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+});
 let splashWin = null;
 let donationWin = null;
-let _quitting = false; // set to true once we are committed to quitting — lets win.on('close') pass through
 
 let _splashLoaded        = false;
 let _pendingSplashStatus = null;
@@ -372,28 +390,6 @@ function createWindow() {
 
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
-  // Intercept close to show the donation popup (WinRAR-style).
-  // _quitting is set before app.quit() so this handler lets it pass through.
-  win.on('close', (e) => {
-    if (_quitting) {
-      // Real quit — clean up sub-windows then let electron proceed
-      if (systemViewPopup && !systemViewPopup.isDestroyed()) {
-        systemViewPopup.destroy();
-        systemViewPopup = null;
-      }
-      return;
-    }
-    e.preventDefault();
-    // If the popup is already open just focus it — don't open a second one
-    if (donationWin && !donationWin.isDestroyed()) {
-      donationWin.focus();
-      return;
-    }
-    // Hide the main window so the user can't trigger another popup while this one is open
-    win.hide();
-    openDonationWindow(true);
-  });
-
   // Auto-scan local backups and all known backpork folders once the renderer is ready.
   // Deferred via setImmediate so the renderer's init() IPC calls (settings, stats, FTP status)
   // get responses immediately — the scan runs after those complete.
@@ -404,12 +400,13 @@ function createWindow() {
     for (const bp of _startupBps) {
       if (!bp) continue;
       try {
-        const { found, newIds } = await scanLocalBackups(bp);
+        const { found, newIds, success, coverage, scan_root_coverage } = await scanLocalBackups(bp);
         queueProsperoFetch(found);
-        win.webContents.send('local:scan:complete', { total: found.length, added: newIds.length });
+        win.webContents.send('local:scan:complete', { success, coverage, scan_root_coverage, total: found.length, added: newIds.length });
         log.info(`[AutoScan] Local (${bp}): ${found.length} game(s), ${newIds.length} new`);
       } catch (e) {
         log.warn('[AutoScan Local]', e.message);
+        win.webContents.send('local:scan:complete', { success: false, coverage: 'partial', total: 0, added: 0 });
       }
     }
 
@@ -449,15 +446,12 @@ function createWindow() {
 }
 
 // ── Donation window ───────────────────────────────────────────────────────────
-// exitMode = true  → "Close Porkfolio" button actually quits the app
-//           false → "Close" button just dismisses the popup (opened from sidebar)
-function openDonationWindow(exitMode = false) {
+function openDonationWindow() {
   if (donationWin && !donationWin.isDestroyed()) {
     donationWin.focus();
     return;
   }
 
-  const query = exitMode ? '?mode=exit' : '';
   donationWin = new BrowserWindow({
     width:           400,
     height:          560,
@@ -479,26 +473,15 @@ function openDonationWindow(exitMode = false) {
     if (donationWin && !donationWin.isDestroyed()) donationWin.show();
   });
 
-  // When the popup is closed by ANY means (button click or its own X)
-  // and we were in exit-mode, commit to quitting.
   donationWin.on('closed', () => {
     donationWin = null;
-    if (exitMode && !_quitting) {
-      _quitting = true;
-      app.quit();
-    }
   });
-  donationWin.loadFile(path.join(__dirname, 'renderer', 'donation.html'), { search: query });
+  donationWin.loadFile(path.join(__dirname, 'renderer', 'donation.html'));
 }
 
 // ── Donation IPC ──────────────────────────────────────────────────────────────
 // Renderer-side donate widget opens the popup in manual mode
-ipcMain.on('donation:show',    () => openDonationWindow(false));
-// "Close Porkfolio" button inside exit-mode popup
-ipcMain.on('donation:exit-app', () => {
-  _quitting = true;
-  app.quit(); // donationWin 'closed' handler will fire but _quitting is already true
-});
+ipcMain.on('donation:show', () => openDonationWindow());
 // Dismiss — manual mode only (sidebar button): just close the popup, main window stays
 ipcMain.on('donation:dismiss', () => {
   if (donationWin && !donationWin.isDestroyed()) donationWin.close();
@@ -514,7 +497,7 @@ ipcMain.handle('donation:gen-qr', async () => {
     const svg = await QRCode.toString(`bitcoin:${btcAddr}`, {
       type:         'svg',
       margin:       1,
-      color:        { dark: '#BB86FC', light: '#1e1e1e' },
+      color:        { dark: '#6AA8FF', light: '#1e1e1e' },
     });
     return { ok: true, svg };
   } catch (e) {
@@ -556,16 +539,6 @@ app.whenReady().then(async () => {
     const cheatStats = db.getCheatStats();
     setSplashStatus(`${dbStats.totalGames} game${dbStats.totalGames !== 1 ? 's' : ''} found · ${cheatStats.files} cheats cached`);
     createWindow();
-    // Auto-launch System View popout immediately using stored settings —
-    // done here in the main process so it opens without waiting for the
-    // renderer's init() sequence (which can take many seconds).
-    if (store.get('sv.autoLoad', false)) {
-      _openSystemViewPopout(
-        store.get('sv.videoDevice', ''),
-        store.get('sv.audioDevice', ''),
-        store.get('sv.resolution',  '')
-      );
-    }
     // Register large IPC modules now that win is set
     _registerMedia(ipcMain,      { win, store, getDesktopSecret, log, ftp, shell, dialog, path, fs, os, http, https, ffmpegPath, spawn, transferMgr, ps5Notify, eNet, app, BrowserWindow });
     _registerConversion(ipcMain, { win, store, log, path, fs, os, spawn, ps5Notify, transferMgr, dialog, ftp });
@@ -578,6 +551,8 @@ app.whenReady().then(async () => {
     _registerBdjbGen(ipcMain,    { app, dialog, log, win });
     _registerTrophyHistory(ipcMain, { app, BrowserWindow, db, parent: win, log });
     _registerTrophyProgression(ipcMain, { app, db });
+    require('./src/ipc/native-trophy-catalog').registerNativeTrophyCatalog(ipcMain, { app, db, dialog });
+    _registerNativeHomebrew(ipcMain, { app, store, db, ftp, log, dialog, getDesktopSecret });
 
     // ── Web UI server — start if enabled in settings ──────────────────────────
     webServer = new WebUIServer({
@@ -618,18 +593,13 @@ ipcMain.handle('settings:get', () => ({
   ftpPassConfigured:hasDesktopSecret('ftpPassword'),
   backupPath:       store.get('backupPath',          ''),
   backupPaths:      store.get('backupPaths',         null) || (store.get('backupPath', '') ? [store.get('backupPath', '')] : []),
-  accentColor:      store.get('accentColor',         '#BB86FC'),
+  accentColor:      store.get('accentColor',         '#6AA8FF'),
   payloadLocalPath: store.get('payload.localPath',   ''),
   payloadRemotePath:store.get('payload.remotePath',  '/data/payloads/'),
-  svResolution:     store.get('sv.resolution',        ''),
-  svVideoDevice:    store.get('sv.videoDevice',       ''),
-  svAudioDevice:    store.get('sv.audioDevice',       ''),
-  svGifFps:         store.get('sv.gifFps',            '10'),
-  svVidQuality:     store.get('sv.vidQuality',        '8000000'),
-  svHotkeys:        store.get('sv.hotkeys',           { mute: 'm', gif: 'g', video: 'v', fullscreen: 'f', popout: 'p' }),
-  svAutoLoad:       store.get('sv.autoLoad',           false),
   savemgrPort:      store.get('savemgr.port',         store.get('savemgrPort', 8082)),
   remoteGamePaths:  store.get('remoteGamePaths',     []),
+  interfaceDensity: store.get('interface.density',    'comfortable'),
+  timeFormat:       store.get('timeFormat',           '24h'),
   mediaLocalPath:      store.get('mediaLocalPath',          ''),
   discordWebhookUrl:       '',
   discordWebhookConfigured:hasDesktopSecret('discordWebhook'),
@@ -671,6 +641,7 @@ ipcMain.handle('settings:get', () => ({
   webUiEnabled:             store.get('webui.enabled',               false),
   webUiPort:                store.get('webui.port',                  6967),
   hashConcurrency:          store.get('hash.concurrency',            8),
+  ps4PackageBuilderSha256: store.get('ps4.packageBuilderSha256', ''),
   ps4PackageBuilderPath:    store.get('ps4.packageBuilderPath',      ''),
   ps4PackageOutputPath:     store.get('ps4.packageOutputPath',       path.join(app.getPath('documents'), 'Chimera', 'ps4-packages')),
   ps5NativePackageBuilderPath: store.get('ps5.nativePackageBuilderPath', ''),
@@ -678,6 +649,15 @@ ipcMain.handle('settings:get', () => ({
 }));
 
 ipcMain.handle('settings:set', (_e, s) => {
+  // Same accepted values as the server registry, so a desktop save never drops these settings.
+  if (s.interfaceDensity != null) {
+    if (!['comfortable', 'compact'].includes(s.interfaceDensity)) throw new Error('Invalid interface density.');
+    store.set('interface.density', s.interfaceDensity);
+  }
+  if (s.timeFormat != null) {
+    if (!['12h', '24h'].includes(s.timeFormat)) throw new Error('Invalid time format.');
+    store.set('timeFormat', s.timeFormat);
+  }
   if (s.ftpHost           != null) store.set('ftp.host',          s.ftpHost);
   if (s.ftpPort           != null) store.set('ftp.port',          s.ftpPort);
   if (s.ftpPorts          != null) store.set('ftp.ports',         s.ftpPorts);
@@ -685,28 +665,25 @@ ipcMain.handle('settings:set', (_e, s) => {
   if (s.ftpPass           != null) setDesktopSecret('ftpPassword', s.ftpPass);
   if (s.backupPath        != null) store.set('backupPath',         s.backupPath);
   if (s.backupPaths       != null) { store.set('backupPaths', s.backupPaths); if (s.backupPaths.length) store.set('backupPath', s.backupPaths[0]); }
+  if (s.ps4PackageBuilderSha256 != null) {
+    if (typeof s.ps4PackageBuilderSha256 !== 'string' || !/^(?:[a-f0-9]{64})?$/.test(s.ps4PackageBuilderSha256)) throw new Error('Invalid PS4 builder SHA-256.');
+    store.set('ps4.packageBuilderSha256', s.ps4PackageBuilderSha256);
+  }
   if (s.ps4PackageBuilderPath != null) {
     const builderRoot = path.resolve(String(s.ps4PackageBuilderPath || ''));
-    if (!fs.existsSync(builderRoot) || !fs.statSync(builderRoot).isDirectory()) throw new Error('De PS4-builderlocatie moet een bestaande map zijn.');
+    if (!fs.existsSync(builderRoot) || !fs.statSync(builderRoot).isDirectory()) throw new Error(L('The PS4 builder location must be an existing folder.', 'De PS4-builderlocatie moet een bestaande map zijn.'));
     store.set('ps4.packageBuilderPath', builderRoot);
   }
   if (s.ps4PackageOutputPath != null) store.set('ps4.packageOutputPath', path.resolve(String(s.ps4PackageOutputPath || '')));
   if (s.ps5NativePackageBuilderPath != null) {
     const builderRoot = path.resolve(String(s.ps5NativePackageBuilderPath || ''));
-    if (!fs.existsSync(builderRoot) || !fs.statSync(builderRoot).isDirectory()) throw new Error('De PS5-packagebridgelocatie moet een bestaande map zijn.');
+    if (!fs.existsSync(builderRoot) || !fs.statSync(builderRoot).isDirectory()) throw new Error(L('The PS5 package bridge location must be an existing folder.', 'De PS5-packagebridgelocatie moet een bestaande map zijn.'));
     store.set('ps5.nativePackageBuilderPath', builderRoot);
   }
   if (s.ps5NativePackageOutputPath != null) store.set('ps5.nativePackageOutputPath', path.resolve(String(s.ps5NativePackageOutputPath || '')));
   if (s.accentColor       != null) store.set('accentColor',        s.accentColor);
   if (s.payloadLocalPath  != null) store.set('payload.localPath',  s.payloadLocalPath);
   if (s.payloadRemotePath != null) store.set('payload.remotePath', s.payloadRemotePath);
-  if (s.svResolution      != null) store.set('sv.resolution',      s.svResolution);
-  if (s.svVideoDevice     != null) store.set('sv.videoDevice',     s.svVideoDevice);
-  if (s.svAudioDevice     != null) store.set('sv.audioDevice',     s.svAudioDevice);
-  if (s.svGifFps          != null) store.set('sv.gifFps',          s.svGifFps);
-  if (s.svVidQuality      != null) store.set('sv.vidQuality',      s.svVidQuality);
-  if (s.svHotkeys         != null) store.set('sv.hotkeys',         s.svHotkeys);
-  if (s.svAutoLoad        != null) store.set('sv.autoLoad',        s.svAutoLoad);
   if (s.savemgrPort       != null) { store.set('savemgr.port', Number(s.savemgrPort)); store.set('savemgrPort', Number(s.savemgrPort)); }
   if (s.remoteGamePaths   != null) store.set('remoteGamePaths',    s.remoteGamePaths);
   if (s.mediaLocalPath    != null) store.set('mediaLocalPath',     s.mediaLocalPath);
@@ -766,7 +743,8 @@ ipcMain.handle('settings:set', (_e, s) => {
 ipcMain.handle('webui:status', () => {
   const running = webServer ? webServer.isRunning() : false;
   const port    = running ? webServer.port : store.get('webui.port', 6967);
-  return { running, port, hosts: ['localhost', '127.0.0.1'], localOnly: true };
+  // The launch URL carries the per-start token; it only travels over IPC to this window.
+  return { running, port, hosts: ['localhost', '127.0.0.1'], localOnly: true, launchUrl: running ? webServer.launchUrl() : null, relayToken: running ? webServer.token : null };
 });
 
 ipcMain.handle('webui:start', async () => {
@@ -819,6 +797,8 @@ async function listLangFiles() {
   return files;
 }
 
+// Not offered until the translation is complete. An imported language file is always the user's choice.
+const HIDDEN_BUNDLED_LANGUAGES = new Set(['fr']);
 ipcMain.handle('lang:list', async () => {
   try {
     const files = await listLangFiles();
@@ -827,7 +807,7 @@ ipcMain.handle('lang:list', async () => {
       try {
         const raw  = await fs.promises.readFile(filePath, 'utf8');
         const data = JSON.parse(raw);
-        if (data.meta && data.meta.code && data.meta.name)
+        if (data.meta && data.meta.code && data.meta.name && !(source === 'bundled' && HIDDEN_BUNDLED_LANGUAGES.has(data.meta.code)))
           langs.push({ code: data.meta.code, name: data.meta.name, source });
       } catch (_) {}
     }
@@ -990,7 +970,7 @@ ipcMain.handle('psnotify:pushPayload', async () => {
 // Upload garlic-savemgr.elf to /data/ps5_autoloader and append it to autoload.txt.
 ipcMain.handle('savemgr:push-payload', async (_event, input = {}) => {
   if (input.confirmation !== 'INSTALLEER GARLIC AUTOLOAD') {
-    throw new Error('Typ INSTALLEER GARLIC AUTOLOAD om deze actie te bevestigen.');
+    throw new Error(L('Type INSTALLEER GARLIC AUTOLOAD to confirm this action.', 'Typ INSTALLEER GARLIC AUTOLOAD om deze actie te bevestigen.'));
   }
   if (!ftp.isConnected() && !ftp.hasCredentials()) throw new Error('Not connected to FTP. Connect to your PS5 first.');
   const localPath = path.join(__dirname, 'build', 'garlic', 'garlic-savemgr.elf');
@@ -998,23 +978,8 @@ ipcMain.handle('savemgr:push-payload', async (_event, input = {}) => {
   // Upload the ELF
   const remoteElf = `${AUTOLOADER_DIR}/garlic-savemgr.elf`;
   await ftp.uploadFile(localPath, remoteElf);
-  // Read autoload.txt, append filename if not already present
-  let content = '';
-  const tmpPath = path.join(os.tmpdir(), `pork-autoload-savemgr-${Date.now()}.txt`);
-  try {
-    await ftp.downloadFile(AUTOLOADER_FILE, tmpPath);
-    content = await fs.promises.readFile(tmpPath, 'utf8');
-  } catch (_) {}
-  const lines = content.split('\n').map(l => l.trim()).filter(Boolean);
-  let appended = false;
-  if (!lines.includes('garlic-savemgr.elf')) {
-    lines.push('garlic-savemgr.elf');
-    const updated = lines.join('\n') + '\n';
-    await fs.promises.writeFile(tmpPath, updated, 'utf8');
-    await ftp.uploadFile(tmpPath, AUTOLOADER_FILE);
-    appended = true;
-  }
-  await fs.promises.unlink(tmpPath).catch(() => {});
+  // Append to the list as it is; a list that cannot be read is never replaced.
+  const appended = await desktopAutoloader().appendOnce('garlic-savemgr.elf');
   // Send a PS5 notification if psnotify is configured
   try {
     const host = store.get('ftp.host', '');
@@ -1206,13 +1171,19 @@ ipcMain.handle('ftp:disconnect', async () => {
 
 ipcMain.handle('ftp:status', () => ({ connected: ftp.isConnected() }));
 
+const desktopStorageObserver = require('./src/services/ps5-storage-observation').createPs5StorageObserver({
+  getContext:() => ({id:'legacy-console',host:String(store.get('ftp.host','')),ftpRevision:ftp.connectionRevision?.(),connection:ftp.connectionIdentity?.()}) });
 async function runDesktopFtpScan() {
+  const endpoint = JSON.stringify([ftp.connectionIdentity(), ftp.connectionRevision?.()]);
   const customPaths = (store.get('remoteGamePaths', []) || []).map(p => p.path).filter(Boolean);
-  const scanResult = await ftp.scanGames(progress => {
+  const storageBefore = await desktopStorageObserver.capture();
+  const rawScan = await ftp.scanGames(progress => {
     win?.webContents.send('ftp:progress', progress);
   }, customPaths);
+  if (JSON.stringify([ftp.connectionIdentity(), ftp.connectionRevision?.()]) !== endpoint) throw new Error(L('The console connection changed during the scan. Run the scan again.', 'De consoleverbinding wijzigde tijdens de scan. Voer de scan opnieuw uit.'));
+  const scanResult = await desktopStorageObserver.enrichScan(rawScan,storageBefore);
   const reconciliation = reconcileConsoleScan(db, scanResult, {
-    consoleProfileId: consoleProfiles?.activeId?.() || 'legacy-console',
+    consoleProfileId: 'legacy-console',
   });
   if (!reconciliation.applied) {
     log.warn(`[FTP] Scan reconcile skipped: ${reconciliation.reason}`);
@@ -1266,12 +1237,13 @@ ipcMain.handle('ftp:find-game', async (_e, { game_id }) => {
 ipcMain.handle('ftp:delete-game', async (_e, input = {}) => {
   requireExactConfirmation(input, 'VERWIJDER VAN PS5');
   const { game_id } = input;
-  const game = db.getGame(game_id);
-  if (!game?.ftp_path) throw new Error('No PS5 path stored for this game — cannot delete.');
-  await ftp.removeDir(game.ftp_path);
-  db.markConsoleInstallAbsent(game_id, game.ftp_path);
-  db.updateGame(game_id, { ftp_path: '' });
-  log.info(`[FTP] Deleted game ${game_id} from PS5 at ${game.ftp_path}`);
+  const location = db.getConsoleLocation(game_id);
+  if (!location) throw new Error('No PS5 path stored for this game — cannot delete.');
+  await ftp.removeDir(guardedGameFolder(location, game_id));
+  db.markConsoleInstallAbsent(game_id, location);
+  db.ensureMetadataGame(game_id);
+  if (db.getGame(game_id)) db.updateGame(game_id, { ftp_path: '' });
+  log.info(`[FTP] Deleted game ${game_id} from PS5 at ${location}`);
   return { success: true };
 });
 
@@ -1534,8 +1506,7 @@ const transferMgr = {
         const subfolder = findGameSubfolder(job.folderPath, job.gameId);
         if (!subfolder) throw new Error(`No folder for ${job.gameId} found in ${job.folderPath}`);
         const localGameDir = path.join(job.folderPath, subfolder);
-        const gameRow      = db.getGame(job.gameId);
-        const remotePath   = gameRow?.ftp_path || `/mnt/sandbox/pfsmnt/${job.gameId}-app0`;
+        const remotePath   = db.getConsoleLocation(job.gameId) || `/mnt/sandbox/pfsmnt/${job.gameId}-app0`;
 
         const porkHooks = {
           onStart:     ({ count, totalBytes }) => {
@@ -1627,18 +1598,18 @@ ipcMain.handle('ftp:download-folder', async (_e, { game_id }) => {
   if (!bp) throw new Error('No game source folder configured. Add one in Settings → Game Source Folders.');
   if (!ftp.isConnected() && !ftp.hasCredentials()) throw new Error('Not connected to FTP. Connect to your PS5 first.');
 
-  const game = db.getGame(game_id);
-  if (!game?.ftp_path) throw new Error('No PS5 path stored for this game. Run a scan first.');
+  const location = db.getConsoleLocation(game_id);
+  if (!location) throw new Error('No PS5 path stored for this game. Run a scan first.');
 
   // Preserve the remote folder name (e.g. PPSA12345-app0) so the backup scanner picks it up.
-  const folderName = game.ftp_path.split('/').filter(Boolean).pop();
+  const folderName = location.split('/').filter(Boolean).pop();
   const localPath  = path.join(bp, folderName);
 
   transferMgr.enqueue('download-folder', {
     label:      `Backup ${game_id} \u2190 PS5`,
     gameId:     game_id,
     localPath,
-    remotePath: game.ftp_path,
+    remotePath: location,
   }).catch(e => log.warn(`[Transfer] Download-folder ${game_id} failed: ${e.message}`));
   return { success: true };
 });
@@ -1664,11 +1635,23 @@ ipcMain.handle('app:is-admin', () => {
 });
 
 // ── Database ──────────────────────────────────────────────────────────────────
-ipcMain.handle('db:games:list',     (_e, filter)             => db.listGames(filter));
-ipcMain.handle('library:titles:list', (_e, filter)           => db.listLibraryTitles(filter));
+function desktopLibraryFirmware(items) {
+  const target = require('./src/services/ps5-package-firmware').selectPackageTargetFirmware(
+    store.get('consoleProfiles.state', {profiles:[]}),
+    store.get(`operations.firmwareObserved.${store.get('consoleProfiles.state', {})?.activeId || 'legacy-console'}`,null),
+    store.get('operations.compatibility', {})?.firmware || null);
+  return items.map(title=>({...title,firmware:require('./src/services/library-firmware-tracker').assessTitleFirmware(title,target)}));
+}
+ipcMain.handle('db:games:list', (_e, filter) => desktopLibraryFirmware(db.listGames(filter)));
+ipcMain.handle('library:titles:list', (_e, filter) => { const packet=db.listLibraryTitles(filter);return {...packet,items:desktopLibraryFirmware(packet.items)}; });
 const desktopEtahenLinkInventory = require('./src/services/etahen-link-inventory-service').createEtahenLinkInventoryService({ db });
 ipcMain.handle('etahen-link:inventory:status', ()            => desktopEtahenLinkInventory.status());
+ipcMain.handle('storage:reservations:list',(_e,input)=>desktopStorageReservationContext().list(input||{}));
+ipcMain.handle('storage:reservations:reconcile-plan',(_e,input)=>desktopStorageReservationContext().planReconciliation(input));
+ipcMain.handle('storage:reservations:reconcile',(_e,input)=>desktopStorageReservationContext().applyReconciliation(input));
 ipcMain.handle('storage:inventory:list', (_e, filter)       => require('./src/services/storage-inventory-service').createStorageInventoryService({ db }).list(filter || {}));
+ipcMain.handle('storage:inventory:refresh',(_e,input)=>require('./src/services/storage-inventory-service').createStorageInventoryService({db}).refresh(input||{}));
+ipcMain.handle('storage:inventory:history',(_e,input)=>require('./src/services/storage-inventory-service').createStorageInventoryService({db}).history(input));
 ipcMain.handle('storage:inventory:label', (_e, input)       => require('./src/services/storage-inventory-service').createStorageInventoryService({ db }).setFriendlyLabel(input || {}));
 ipcMain.handle('storage:locator:list', (_e, input)          => require('./src/services/storage-inventory-service').createStorageInventoryService({ db }).locateTitles(input || {}));
 const guidedMoveService = require('./src/services/guided-game-move-service').createGuidedGameMoveService({ db });
@@ -1678,17 +1661,27 @@ ipcMain.handle('guided-move:cancel', (_e, input)            => guidedMoveService
 ipcMain.handle('guided-move:reconcile', (_e, input)         => guidedMoveService.reconcile(input?.id));
 const gameMoveAdapter = require('./src/services/game-move-adapter-service').createGameMoveAdapterService();
 ipcMain.handle('game-move:capabilities', ()                 => gameMoveAdapter.probe());
-ipcMain.handle('install:destinations:list', (_e, input)     => require('./src/services/install-destination-service').createInstallDestinationService({ inventory: require('./src/services/storage-inventory-service').createStorageInventoryService({ db }) }).listDestinations(input || {}));
+function desktopCompatibilityContext() {
+  const evidence = require('./src/services/compatibility-provider-service').createCompatibilityProviderService({ repository: require('./src/services/compatibility-provider-service').createSqliteCompatibilityRepository({ db }), providers: [] });
+  return { evidence, guidance: require('./src/services/compatibility-guidance-service').createCompatibilityGuidanceService({ compatibility: evidence }) };
+}
+ipcMain.handle('compatibility:guidance', (_e, input) => desktopCompatibilityContext().guidance.evaluate(input));
+ipcMain.handle('compatibility:history', (_e, input) => desktopCompatibilityContext().evidence.history(input));
+ipcMain.handle('compatibility:diff', (_e, input) => desktopCompatibilityContext().evidence.diff(input));
+ipcMain.handle('compatibility:decision', (_e, input) => desktopCompatibilityContext().guidance.exportDecision(input));
+ipcMain.handle('ps5-native-packages:vault-status',()=>desktopPs5NativePackageContext().service.vaultLocationStatus({configuredRoot:String(store.get('ps5.nativePackageOutputPath',path.join(app.getPath('documents'),'Chimera','ps5-native-packages')))}));
+ipcMain.handle('install:destinations:refresh',async(_e,input)=>{const expected=JSON.stringify([store.get('ftp.host',''),ftp.connectionIdentity?.(),ftp.connectionRevision?.()]);const observation=await desktopStorageObserver.capture();if(expected!==JSON.stringify([store.get('ftp.host',''),ftp.connectionIdentity?.(),ftp.connectionRevision?.()]))throw new Error(L('The console changed while refreshing storage.','De console wijzigde tijdens het vernieuwen van opslag.'));if(observation.available)require('./src/services/ps5-storage-observation').persistStorageObservation(db,observation,'legacy-console');else require('./src/services/storage-inventory-service').createStorageInventoryService({db}).markProfileUnknown({consoleProfileId:'legacy-console',observedAt:observation.observedAt});const selector=require('./src/services/install-destination-service').createInstallDestinationService({inventory:require('./src/services/storage-inventory-service').createStorageInventoryService({db}),compatibility:desktopCompatibilityContext().guidance,consoleProfileId:'legacy-console'});return {...selector.listDestinations(input||{}),refresh:{available:observation.available===true,observedAt:observation.observedAt||null,reason:observation.reason||null,consoleWrites:0}};});
+ipcMain.handle('install:destinations:list', (_e, input)     => require('./src/services/install-destination-service').createInstallDestinationService({ inventory: require('./src/services/storage-inventory-service').createStorageInventoryService({ db }), compatibility: desktopCompatibilityContext().guidance,consoleProfileId:'legacy-console' }).listDestinations(input || {}));
 let desktopPs4Packages = null;
 let desktopPs4PackagesKey = '';
 function desktopPs4PackageContext() {
   const outputRoot = path.resolve(store.get('ps4.packageOutputPath', path.join(app.getPath('documents'), 'Chimera', 'ps4-packages')));
   const builderRoot = String(store.get('ps4.packageBuilderPath', '') || '');
   const sourceRoots = (store.get('backupPaths', null) || (store.get('backupPath', '') ? [store.get('backupPath', '')] : [])).filter(root => root && fs.existsSync(root)).map(root => path.resolve(root));
-  const key = JSON.stringify({ outputRoot, builderRoot, sourceRoots });
+  const key = JSON.stringify({ outputRoot, builderRoot, sourceRoots, expectedSha256: store.get('ps4.packageBuilderSha256', null) });
   if (!desktopPs4Packages || desktopPs4PackagesKey !== key) {
     fs.mkdirSync(outputRoot, { recursive: true });
-    const provider = createPs4PkgBuilderProvider({ toolRoot: builderRoot, allowedWorkRoots: [outputRoot], allowedSourceRoots: sourceRoots });
+    const provider = createPs4PkgBuilderProvider({ toolRoot: builderRoot, expectedSha256: store.get('ps4.packageBuilderSha256', null), allowedWorkRoots: [outputRoot], allowedSourceRoots: sourceRoots });
     desktopPs4Packages = createPs4PackageBackupService({ allowedRoots: () => [...sourceRoots, outputRoot], outputRoot, stateFile: path.join(app.getPath('userData'), 'ps4-package-jobs.json'), provider, registrar: manifest => registerPs4PackageManifest({ db, outputRoot, manifest }) });
     desktopPs4PackagesKey = key;
   }
@@ -1705,20 +1698,27 @@ ipcMain.handle('package-recipes:list', (_e, input) => ({ packageSets: createV3Re
 ipcMain.handle('package-catalog:list', () => ({ generatedAt: Date.now(), sets: createV3Repositories(db).packageSets.listCatalog(), semantics: { inventoryOnly: true, installedInferred: false } }));
 ipcMain.handle('ps4-packages:restore-plan', async (_e, input) => {
   const packageSet = createV3Repositories(db).packageSets.listByTitle(input.titleId).find(item => item.id === Number(input.packageSetId));
-  if (!packageSet) throw new Error('PS4 packageset niet gevonden.');
+  if (!packageSet) throw new Error(L('PS4 package set not found.', 'PS4 packageset niet gevonden.'));
   require('./src/services/ps4-pkg-installer-adapter').validateOrder(packageSet.components);
   return { packageSet, orderedComponents: packageSet.components, installer: { reachable: false, reason: 'server-origin-required' }, confirmation: 'INSTALL PS4 PACKAGES', installed: false, postScanRequired: true };
 });
-ipcMain.handle('ps4-packages:restore', (_e, input) => { requireExactConfirmation(input, 'INSTALL PS4 PACKAGES'); throw Object.assign(new Error('Start PKG-herstel via de Chimera-server met een geconfigureerde HTTPS-origin; de desktopapp publiceert geen anonieme packagebestanden.'), { code: 'PS4_RESTORE_SERVER_REQUIRED' }); });
+ipcMain.handle('ps4-packages:restore', (_e, input) => { requireExactConfirmation(input, 'INSTALL PS4 PACKAGES'); throw Object.assign(new Error(L('Start the PKG restore through the Chimera server with a configured HTTPS origin; the desktop app does not publish anonymous package files.', 'Start PKG-herstel via de Chimera-server met een geconfigureerde HTTPS-origin; de desktopapp publiceert geen anonieme packagebestanden.')), { code: 'PS4_RESTORE_SERVER_REQUIRED' }); });
 ipcMain.handle('ps4-packages:restore-verify', async (_e, input) => {
   await runDesktopFtpScan();
   const row = db.runQuery(`SELECT ci.install_state,ci.installed_version,ci.observed_at FROM console_installs ci JOIN titles t ON t.id=ci.title_id WHERE t.platform='ps4' AND t.title_id='${String(input.titleId || '').toUpperCase().replace(/'/g, "''")}' ORDER BY ci.observed_at DESC LIMIT 1`)[0];
   return row?.install_state === 'observed' ? { verified: true, installed: true, launchVerified: false, productionRestorable: false, nextAction: 'launch-qualification-server-required', source: 'post-install-console-scan', evidence: row } : { verified: false, installed: false, launchVerified: false, productionRestorable: false, source: 'post-install-console-scan', reason: 'console-install-not-observed' };
 });
+let desktopPs5PackageOrganization = null;
+let desktopPs5PackageOrganizationKey = '';
 let desktopPs5NativePackages = null;
 let desktopPs5NativePackagesKey = '';
+let desktopHostStorageReservations=null;
+function desktopStorageReservationContext(){return desktopHostStorageReservations ||= require('./src/services/storage-reservation-service').createStorageReservationService({stateFile:path.join(app.getPath('userData'),'storage-reservations.json'),reconcileOwner:record=>desktopPs5NativePackageContext().service.inspectCapacityOwner(record)});}
+
+let desktopNativeActiveOutputRoot=null;
 function desktopPs5NativePackageContext() {
-  const outputRoot = path.resolve(store.get('ps5.nativePackageOutputPath', path.join(app.getPath('documents'), 'Chimera', 'ps5-native-packages')));
+  const configuredOutputRoot = path.resolve(store.get('ps5.nativePackageOutputPath', path.join(app.getPath('documents'), 'Chimera', 'ps5-native-packages')));
+  const outputRoot=desktopNativeActiveOutputRoot||configuredOutputRoot;
   const consoleStagingRoot = path.resolve(store.get('ps5.consoleStagingPath', path.join(app.getPath('documents'), 'Chimera', 'ps5-console-staging')));
   const builderRoot = String(store.get('ps5.nativePackageBuilderPath', '') || '');
   const sourceRoots = (store.get('backupPaths', null) || (store.get('backupPath', '') ? [store.get('backupPath', '')] : [])).filter(root => root && fs.existsSync(root)).map(root => path.resolve(root));
@@ -1728,24 +1728,81 @@ function desktopPs5NativePackageContext() {
     fs.mkdirSync(outputRoot, { recursive: true });
     fs.mkdirSync(consoleStagingRoot, { recursive: true });
     const provider = createPs5NativePkgBuilderProvider({ toolRoot: builderRoot, allowedWorkRoots: [outputRoot], allowedSourceRoots });
-    desktopPs5NativePackages = createPs5NativePackageService({ allowedRoots: () => [...allowedSourceRoots, outputRoot], outputRoot, stateFile: path.join(app.getPath('userData'), 'ps5-native-package-jobs.json'), provider, registrar: manifest => registerPs5NativePackageManifest({ db, outputRoot, manifest }) });
-    desktopPs5NativePackagesKey = key;
+    desktopPs5NativePackages = createPs5NativePackageService({ capacityReservations:desktopStorageReservationContext(), artifactAvailable: filename => desktopPs5PackageOrganizationContext().assertArtifactAvailable(filename), allowedRoots: () => [...allowedSourceRoots, outputRoot], outputRoot, stateFile: path.join(app.getPath('userData'), 'ps5-native-package-jobs.json'), provider, packageSetActive: id => require('./src/services/v3-repositories').createV3Repositories(db).packageSets.listCatalog().some(set => set.id === Number(id)), registrar: async (manifest, job) => {
+      manifest = normalizePs5BuilderManifest(manifest);
+      const published = job?.sourceSelection ? await desktopPs5FolderConversion().publish(job, manifest) : null;
+      published?.assertCurrent();
+      const registration = await registerPs5NativePackageManifestAsync({ db, outputRoot: published?.root || outputRoot, manifest: published?.manifest || manifest, storage: published?.storage });
+      const cleanup = published ? await desktopPs5FolderConversion().finalize(job, manifest, published) : null;
+      return { ...registration, ...(published ? { cleanup, folderOutput: published.relativePath, publishedArtifacts: published.manifest.components.map(({ id, absolutePath, sha256, size }) => ({ id, absolutePath, sha256, size })) } : {}) };
+    } });
+    desktopPs5NativePackagesKey = key;desktopNativeActiveOutputRoot=outputRoot;
   }
-  return { outputRoot, service: desktopPs5NativePackages };
+  return { outputRoot, sourceRoots: allowedSourceRoots, service: desktopPs5NativePackages };
 }
+function desktopPs5PackageOrganizationContext() {
+  const context = desktopPs5NativePackageContext(), key = JSON.stringify([context.outputRoot, context.sourceRoots]);
+  if (!desktopPs5PackageOrganization || desktopPs5PackageOrganizationKey !== key) {
+    desktopPs5PackageOrganization = require('./src/services/ps5-package-organization-service').createPs5PackageOrganizationService({ db,
+      cleanupRecovery: titleId => desktopPs5PackageCleanupContext().latest(titleId),
+      stateRoot: path.join(app.getPath('userData'), 'package-organization'), outputRoot: context.outputRoot, allowedRoots: () => context.sourceRoots,
+      jobs: () => [...context.service.list(), ...desktopPs5ConsoleStagingContext().service.list()], operations: () => [], reservations: () => [], handoffs: () => context.service.handoffReferences(),
+      relocatePublishedArtifacts: (moves, direction) => context.service.relocatePublishedArtifacts(moves, direction),
+      audit: (event, details) => log.info('[Package organization]', event, details) });
+    desktopPs5PackageOrganizationKey = key;
+  }
+  return desktopPs5PackageOrganization;
+}
+let desktopFolderConversion=null,desktopFolderPackageService=null;
+function desktopPs5FolderConversion(){const context=desktopPs5NativePackageContext();if(desktopFolderPackageService!==context.service){desktopFolderConversion=createPs5FolderConversionService({capacityReservations:desktopStorageReservationContext(),listTitles:filter=>db.listLibraryTitles(filter),allowedRoots:()=>context.sourceRoots,packages:context.service,archiveStateRoot:path.join(app.getPath('userData'),'ps5-archive-preparations'),fakelibSource:()=>desktopFakelibStore().activePath()||store.get('bpgen.fakelibDir','')||null});desktopFolderPackageService=context.service;}return desktopFolderConversion;}
+
 ipcMain.handle('ps5-native-packages:builder-status', () => desktopPs5NativePackageContext().service.builderStatus());
+ipcMain.handle('ps5-native-packages:folder-sources', (_e, input) => desktopPs5FolderConversion().sources(input));
+ipcMain.handle('ps5-native-packages:folder-prepare', (_e, input) => { desktopPs5PackageOrganizationContext().assertTitleAvailable(input.titleId); return desktopPs5FolderConversion().prepare(input); });
+ipcMain.handle('ps5-native-packages:folder-make-backport', (_e, input) => { desktopPs5PackageOrganizationContext().assertTitleAvailable(input.titleId); return desktopPs5FolderConversion().makeBackport(input); });
+function desktopFakelibStore(){return createFakelibStore({root:path.join(app.getPath('userData'),'ps5-fakelib'),allowedRoots:()=>desktopPs5NativePackageContext().sourceRoots});}
+ipcMain.handle('ps5-native-packages:folder-backport-build', (_e, input) => { desktopPs5PackageOrganizationContext().assertTitleAvailable(input.titleId); return desktopPs5FolderConversion().backportBuild(input); });
+ipcMain.handle('ps5-fakelib:list', () => desktopFakelibStore().list());
+ipcMain.handle('ps5-fakelib:import', (_e, input = {}) => desktopFakelibStore().importSet({ sourcePath: input.sourcePath, label: input.label }));
+ipcMain.handle('ps5-fakelib:select', (_e, input = {}) => desktopFakelibStore().select(String(input.id || '')));
+ipcMain.handle('ps5-native-packages:folder-start', (_e, input) => { desktopPs5PackageOrganizationContext().assertTitleAvailable(input.titleId); return desktopPs5FolderConversion().start(input); });
+ipcMain.handle('ps5-native-packages:folder-convert', (_e, input) => { desktopPs5PackageOrganizationContext().assertTitleAvailable(input.titleId); return desktopPs5FolderConversion().convert(input); });
+ipcMain.handle('ps5-native-packages:folder-cancel', (_e, input) => desktopPs5FolderConversion().cancel(input));
+ipcMain.handle('ps5-native-packages:folder-organize', (_e, input) => { desktopPs5PackageOrganizationContext().assertTitleAvailable(input.titleId); return desktopPs5FolderConversion().organize(input); });
+ipcMain.handle('ps5-native-packages:download', async (_e, input) => {
+  const service = desktopPs5NativePackageContext().service;
+  const link = await service.download(input); const artifact = service.resolvePackageHandoff(link.downloadUrl);
+  const selected = await dialog.showSaveDialog({ defaultPath: link.filename, filters: [{ name: 'PS5 package', extensions: ['pkg'] }] });
+  if (selected.canceled || !selected.filePath) return { canceled: true };
+  if (path.resolve(selected.filePath) === path.resolve(artifact.filePath)) return { canceled: false, filename: link.filename };
+  const temporary = `${selected.filePath}.${require('node:crypto').randomUUID()}.part`;
+  try {
+    await fs.promises.copyFile(artifact.filePath, temporary, fs.constants.COPYFILE_EXCL);
+    const hash = require('node:crypto').createHash('sha256');
+    for await (const chunk of fs.createReadStream(temporary)) hash.update(chunk);
+    if (hash.digest('hex') !== link.sha256) throw new Error(L('The exported package changed during copying.', 'Het geëxporteerde pakket wijzigde tijdens het kopiëren.'));
+    await fs.promises.rename(temporary, selected.filePath);
+    return { canceled: false, filename: link.filename, sha256: link.sha256, size: link.size };
+  } finally { if (fs.existsSync(temporary)) await fs.promises.unlink(temporary); }
+});
+ipcMain.handle('ps5-native-packages:organization-plan', (_e, input) => desktopPs5PackageOrganizationContext().plan(input));
+ipcMain.handle('ps5-native-packages:organization-status', (_e, input) => desktopPs5PackageOrganizationContext().status(input.id));
+ipcMain.handle('ps5-native-packages:organization-latest', (_e, input) => desktopPs5PackageOrganizationContext().latest(input));
+ipcMain.handle('ps5-native-packages:organization-apply', (_e, input) => { requireExactConfirmation(input, desktopPs5PackageOrganizationContext().status(input.id).confirmation); return desktopPs5PackageOrganizationContext().apply(input); });
+ipcMain.handle('ps5-native-packages:organization-undo', (_e, input) => { requireExactConfirmation(input, desktopPs5PackageOrganizationContext().status(input.id).rollbackConfirmation); return desktopPs5PackageOrganizationContext().undo(input); });
 ipcMain.handle('ps5-native-packages:inspect-backup', (_e, input) => desktopPs5NativePackageContext().service.inspectBackup(input));
 ipcMain.handle('ps5-native-packages:inspect-package', (_e, input) => desktopPs5NativePackageContext().service.inspectPackage(input.filePath));
+ipcMain.handle('ps5-native-packages:import-package', (_e, input) => desktopPs5NativePackageContext().service.importPackage(input));
 ipcMain.handle('ps5-native-packages:control-status', () => ({ status: 'server-required', installAuthorized: false }));
 ipcMain.handle('ps5-native-packages:control-import', () => { throw Object.assign(new Error('Importeer de upstream control-PKG via de Chimera-server.'), { code: 'PS5_CONTROL_SERVER_REQUIRED' }); });
 ipcMain.handle('ps5-native-packages:control-restore', (_e, input) => { requireExactConfirmation(input, 'INSTALL PS5 UPSTREAM CONTROL PACKAGE'); throw Object.assign(new Error('Installeer de upstream control-PKG via de Chimera-server.'), { code: 'PS5_CONTROL_SERVER_REQUIRED' }); });
 ipcMain.handle('ps5-native-packages:control-restore-verify', () => { throw Object.assign(new Error('Voer de control-post-scan uit via de Chimera-server.'), { code: 'PS5_CONTROL_SERVER_REQUIRED' }); });
 ipcMain.handle('ps5-native-packages:a8-distinct-control-status', () => ({ status: 'server-required', installed: false, launchVerified: false, productionRestorable: false }));
-ipcMain.handle('ps5-native-packages:a8-distinct-control-prepare', () => { throw Object.assign(new Error('Bereid het bevroren A8-controlartifact voor via de Chimera-server.'), { code: 'PS5_A8_CONTROL_SERVER_REQUIRED' }); });
+ipcMain.handle('ps5-native-packages:a8-distinct-control-prepare', () => { throw Object.assign(new Error(L('Prepare the frozen A8 control artifact through the Chimera server.', 'Bereid het bevroren A8-controlartifact voor via de Chimera-server.')), { code: 'PS5_A8_CONTROL_SERVER_REQUIRED' }); });
 ipcMain.handle('ps5-native-packages:a8-distinct-control-install-plan', () => { throw Object.assign(new Error('Voer de verse A8-controlpreflight uit via de Chimera-server.'), { code: 'PS5_A8_CONTROL_SERVER_REQUIRED' }); });
 ipcMain.handle('ps5-native-packages:a8-distinct-control-install', (_e, input) => { requireExactConfirmation(input, 'INSTALL PS5 A9 CONTROL CHIM00002'); throw Object.assign(new Error('Installeer de canonieke control via de Chimera-server.'), { code: 'PS5_A8_CONTROL_SERVER_REQUIRED' }); });
 ipcMain.handle('ps5-native-packages:a10-transition-control-status', () => ({ status: 'server-required', installed: false, launchVerified: false, productionRestorable: false }));
-ipcMain.handle('ps5-native-packages:a10-transition-control-prepare', () => { throw Object.assign(new Error('Bereid het bevroren A10-controlartifact voor via de Chimera-server.'), { code: 'PS5_A10_CONTROL_SERVER_REQUIRED' }); });
+ipcMain.handle('ps5-native-packages:a10-transition-control-prepare', () => { throw Object.assign(new Error(L('Prepare the frozen A10 control artifact through the Chimera server.', 'Bereid het bevroren A10-controlartifact voor via de Chimera-server.')), { code: 'PS5_A10_CONTROL_SERVER_REQUIRED' }); });
 ipcMain.handle('ps5-native-packages:a10-transition-control-install-plan', () => { throw Object.assign(new Error('Voer de verse A10-controlpreflight uit via de Chimera-server.'), { code: 'PS5_A10_CONTROL_SERVER_REQUIRED' }); });
 ipcMain.handle('ps5-native-packages:a10-transition-control-install', (_e, input) => { requireExactConfirmation(input, 'INSTALL PS5 A10 CONTROL CHIM00003'); throw Object.assign(new Error('Installeer de A10 transition control via de Chimera-server.'), { code: 'PS5_A10_CONTROL_SERVER_REQUIRED' }); });
 ipcMain.handle('ps5-native-packages:launch-reference-status', () => ({ status: 'server-required', installAuthorized: false, launchVerified: false }));
@@ -1757,10 +1814,30 @@ ipcMain.handle('ps5-native-packages:compare', (_e, input) => {
   return comparePs5PackageSets({ candidate: sets.find(item => item.id === Number(input.candidatePackageSetId)), reference: sets.find(item => item.id === Number(input.referencePackageSetId)), operations: [], inspectPackage: filePath => desktopPs5NativePackageContext().service.inspectPackage(filePath) });
 });
 ipcMain.handle('ps5-native-packages:create', (_e, input) => desktopPs5NativePackageContext().service.create(input));
+ipcMain.handle('ps5-native-packages:history',(_e,input)=>desktopPs5NativePackageContext().service.history(input||{}));
+ipcMain.handle('ps5-native-packages:archive-job',(_e,input)=>desktopPs5NativePackageContext().service.archiveJob(input.id,input.archived));
+ipcMain.handle('ps5-native-packages:cancel-job',(_e,input)=>desktopPs5NativePackageContext().service.cancelJob(input.id));
+ipcMain.handle('ps5-native-packages:state-status',()=>desktopPs5NativePackageContext().service.stateStatus());
+ipcMain.handle('ps5-native-packages:state-reload',()=>desktopPs5NativePackageContext().service.reload());
+ipcMain.handle('ps5-native-packages:state-recovery-plan',()=>desktopPs5NativePackageContext().service.stateRecoveryPlan());
+ipcMain.handle('ps5-native-packages:state-recover',(_e,input)=>desktopPs5NativePackageContext().service.restoreJobState(input));
 ipcMain.handle('ps5-native-packages:list', () => desktopPs5NativePackageContext().service.list());
 ipcMain.handle('ps5-native-packages:get', (_e, input) => desktopPs5NativePackageContext().service.get(input.id));
-ipcMain.handle('ps5-native-packages:run', (_e, input) => desktopPs5NativePackageContext().service.start(input.id));
-ipcMain.handle('ps5-native-packages:resume', (_e, input) => desktopPs5NativePackageContext().service.resume(input.id));
+ipcMain.handle('ps5-native-packages:run', (_e, input) => { desktopPs5PackageOrganizationContext().assertTitleAvailable(desktopPs5NativePackageContext().service.get(input.id).titleId); return desktopPs5NativePackageContext().service.start(input.id); });
+ipcMain.handle('ps5-native-packages:resume', (_e, input) => { desktopPs5PackageOrganizationContext().assertTitleAvailable(desktopPs5NativePackageContext().service.get(input.id).titleId); return desktopPs5NativePackageContext().service.resume(input.id); });
+let desktopPs5PackageCleanup;
+function desktopPs5PackageCleanupContext() {
+  const context = desktopPs5NativePackageContext();
+  desktopPs5PackageCleanup ||= require('./src/services/ps5-package-cleanup-service').createPs5PackageCleanupService({ db, outputRoot: context.outputRoot,
+    allowedRoots: () => desktopPs5NativePackageContext().sourceRoots, assertAvailable: titleId => desktopPs5PackageOrganizationContext().assertTitleAvailable(titleId), operations: () => [],
+    jobs: () => [...context.service.list(), ...desktopPs5ConsoleStagingContext().service.list()], handoffs: () => context.service.handoffReferences() });
+  return desktopPs5PackageCleanup;
+}
+ipcMain.handle('ps5-native-packages:cleanup', (_e, input) => {
+  const { action, ...payload } = input;
+  if (!['plan', 'apply', 'restore', 'latest'].includes(action)) throw new TypeError('Invalid package cleanup action.');
+  return desktopPs5PackageCleanupContext()[action](action === 'latest' ? payload.titleId : payload);
+});
 let desktopPs5ConsoleStaging = null;
 let desktopPs5ConsoleStagingKey = '';
 function desktopPs5ConsoleStagingContext() {
@@ -1807,14 +1884,15 @@ function desktopPs5ProfileContext() {
   return desktopPs5Profiles;
 }
 ipcMain.handle('ps5-profile:inspect', () => desktopPs5ProfileContext().inspect());
+ipcMain.handle('ps5-profile:boot-inspect', () => ({items:[],consoleWrites:0,reason:'server-required'}));
 ipcMain.handle('ps5-profile:runtime-status', () => ({ product: 'ps5upload', version: '5.2.1', engine: { available: false, verified: false, reason: 'server-required' }, payload: { verified: false, reason: 'server-required' }, console: { configured: Boolean(store.get('ftp.host', '')) }, ports: { engine: 19113, transfer: 9113, management: 9114, loader: 9021 } }));
 ipcMain.handle('ps5-profile:runtime-preflight', () => ({ ready: false, engine: { available: false, verified: false, reason: 'server-required' }, payload: { verified: false, reason: 'server-required' }, console: { configured: Boolean(store.get('ftp.host', '')) }, loader: { port: 9021, reachable: false, reason: 'server-required' } }));
-ipcMain.handle('ps5-profile:start-payload', (_e, input) => { requireExactConfirmation(input, 'START PS5 PROFILE PAYLOAD'); throw Object.assign(new Error('Start de vastgepinde PS5Upload-payload via de Chimera-server.'), { code: 'PS5UPLOAD_SERVER_REQUIRED' }); });
+ipcMain.handle('ps5-profile:start-payload', (_e, input) => { requireExactConfirmation(input, 'START PS5 PROFILE PAYLOAD'); throw Object.assign(new Error(L('Start the pinned PS5Upload payload through the Chimera server.', 'Start de vastgepinde PS5Upload-payload via de Chimera-server.')), { code: 'PS5UPLOAD_SERVER_REQUIRED' }); });
 ipcMain.handle('ps5-p15-a10:runtime-status', () => ({ status: 'server-required', liveActionAuthorized: false, payloadStartAuthorized: false, productionRestorable: false }));
-ipcMain.handle('ps5-p15-a10:runtime-plan', () => { throw Object.assign(new Error('Maak het A10-runtimeplan via de Chimera-server.'), { code: 'P15_A10_SERVER_REQUIRED' }); });
+ipcMain.handle('ps5-p15-a10:runtime-plan', () => { throw Object.assign(new Error(L('Create the A10 runtime plan through the Chimera server.', 'Maak het A10-runtimeplan via de Chimera-server.')), { code: 'P15_A10_SERVER_REQUIRED' }); });
 ipcMain.handle('ps5-p15-a10:runtime-stage', (_e, input) => { requireExactConfirmation(input, 'STAGE CHIMERA P15 A10 TRANSITION RUNTIME'); throw Object.assign(new Error('Stage de A10-runtime via de Chimera-server.'), { code: 'P15_A10_SERVER_REQUIRED' }); });
-ipcMain.handle('ps5-p15-a10:payload-start', (_e, input) => { requireExactConfirmation(input, 'START PS5 A10 PROFILE PAYLOAD'); throw Object.assign(new Error('Start de A10-payload via de Chimera-server.'), { code: 'P15_A10_SERVER_REQUIRED' }); });
-ipcMain.handle('ps5-p15-a10:runtime-restore', (_e, input) => { requireExactConfirmation(input, 'RESTORE PS5 PRODUCTION PROFILE RUNTIME'); throw Object.assign(new Error('Herstel de productieruntime via de Chimera-server.'), { code: 'P15_A10_SERVER_REQUIRED' }); });
+ipcMain.handle('ps5-p15-a10:payload-start', (_e, input) => { requireExactConfirmation(input, 'START PS5 A10 PROFILE PAYLOAD'); throw Object.assign(new Error(L('Start the A10 payload through the Chimera server.', 'Start de A10-payload via de Chimera-server.')), { code: 'P15_A10_SERVER_REQUIRED' }); });
+ipcMain.handle('ps5-p15-a10:runtime-restore', (_e, input) => { requireExactConfirmation(input, 'RESTORE PS5 PRODUCTION PROFILE RUNTIME'); throw Object.assign(new Error(L('Restore the production runtime through the Chimera server.', 'Herstel de productieruntime via de Chimera-server.')), { code: 'P15_A10_SERVER_REQUIRED' }); });
 ipcMain.handle('ps5-p15-r2:status', () => ({ schema: 'chimera.ps5-p15-r2-qualification-state.v1', profile: null, readiness: null, budget: { state: 'blocked', used: 0, total: 1 }, lastQualification: null, lastResult: null, serverRequired: true }));
 ipcMain.handle('ps5-p15-r2:preflight', () => { throw Object.assign(new Error('Run de P15-R2-preflight via de Chimera-server.'), { code: 'P15_R2_SERVER_REQUIRED' }); });
 ipcMain.handle('ps5-p15-r2:qualify', () => { throw Object.assign(new Error('Run de P15-R2-kwalificatie via de Chimera-server.'), { code: 'P15_R2_SERVER_REQUIRED' }); });
@@ -1825,18 +1903,22 @@ ipcMain.handle('ps5-profile:prepare-avatar', (_e, input) => desktopPs5ProfileCon
 ipcMain.handle('ps5-profile:apply', (_e, input) => desktopPs5ProfileContext().apply(input));
 ipcMain.handle('ps5-profile:rollback', (_e, input) => desktopPs5ProfileContext().rollback(input));
 ipcMain.handle('ps5-native-packages:restore-plan', async (_e, input) => {
-  const packageSet = createV3Repositories(db).packageSets.listByTitle(input.titleId).find(item => item.id === Number(input.packageSetId));
-  if (!packageSet || packageSet.platform !== 'ps5' || packageSet.manifest?.packageFormat?.container !== 'FIH') throw new Error('Geverifieerde PS5 FIH-packageset niet gevonden.');
-  return { packageSet, orderedComponents: packageSet.components, installer: { reachable: false, reason: 'server-origin-required' }, confirmation: 'INSTALL PS5 DEBUG PACKAGE', installed: false, postScanRequired: true, experimental: true };
+  let packageSet = createV3Repositories(db).packageSets.listByTitle(input.titleId).find(item => item.id === Number(input.packageSetId));
+  if (!packageSet || packageSet.platform !== 'ps5' || packageSet.manifest?.packageFormat?.container !== 'FIH') throw new Error(L('Verified PS5 FIH package set not found.', 'Geverifieerde PS5 FIH-packageset niet gevonden.'));
+  packageSet = require('./src/services/ps5-package-component-selection').selectRegisteredComponents(packageSet, input.componentIds);
+  return { packageSet, componentIds: packageSet.components.map(item => item.componentId), orderedComponents: packageSet.components, installer: { reachable: false, reason: 'server-origin-required' }, confirmation: 'INSTALL PS5 DEBUG PACKAGE', installed: false, postScanRequired: true, experimental: true };
 });
-ipcMain.handle('ps5-native-packages:restore', (_e, input) => { requireExactConfirmation(input, 'INSTALL PS5 DEBUG PACKAGE'); throw Object.assign(new Error('Start PS5 PKG-herstel via de Chimera-server met een geconfigureerde HTTPS-origin.'), { code: 'PS5_RESTORE_SERVER_REQUIRED' }); });
+// Desktop never starts PS5 package restores (they run on the server), so its list is always empty.
+ipcMain.handle('ps5-native-packages:restore-list', () => []);
+ipcMain.handle('ps5-native-packages:restore-reconcile',()=>{throw Object.assign(new Error(L('Observe the retained installation through the Chimera server.','Controleer de bewaarde installatie via de Chimera-server.')),{code:'PS5_RESTORE_SERVER_REQUIRED'});});
+ipcMain.handle('ps5-native-packages:restore', (_e, input) => { requireExactConfirmation(input, 'INSTALL PS5 DEBUG PACKAGE'); throw Object.assign(new Error(L('Start the PS5 PKG restore through the Chimera server with a configured HTTPS origin.', 'Start PS5 PKG-herstel via de Chimera-server met een geconfigureerde HTTPS-origin.')), { code: 'PS5_RESTORE_SERVER_REQUIRED' }); });
 ipcMain.handle('ps5-native-packages:restore-verify', async (_e, input) => {
   await runDesktopFtpScan();
   const row = db.runQuery(`SELECT ci.install_state,ci.installed_version,ci.observed_at FROM console_installs ci JOIN titles t ON t.id=ci.title_id WHERE t.platform='ps5' AND t.title_id='${String(input.titleId || '').toUpperCase().replace(/'/g, "''")}' ORDER BY ci.observed_at DESC LIMIT 1`)[0];
   return row?.install_state === 'observed' ? { verified: true, installed: true, source: 'post-install-console-scan', evidence: row } : { verified: false, installed: false, source: 'post-install-console-scan', reason: 'console-install-not-observed' };
 });
-ipcMain.handle('ps5-native-packages:restore-launch-plan', () => { throw Object.assign(new Error('Launch qualification vereist de Chimera-server en de vastgepinde PS5Upload-runtime.'), { code: 'PS5_RESTORE_SERVER_REQUIRED' }); });
-ipcMain.handle('ps5-native-packages:restore-launch', () => { throw Object.assign(new Error('Start launch qualification via de Chimera-server.'), { code: 'PS5_RESTORE_SERVER_REQUIRED' }); });
+ipcMain.handle('ps5-native-packages:restore-launch-plan', () => { throw Object.assign(new Error(L('Launch qualification requires the Chimera server and the pinned PS5Upload runtime.', 'Launch qualification vereist de Chimera-server en de vastgepinde PS5Upload-runtime.')), { code: 'PS5_RESTORE_SERVER_REQUIRED' }); });
+ipcMain.handle('ps5-native-packages:restore-launch', () => { throw Object.assign(new Error(L('Start launch qualification through the Chimera server.', 'Start launch qualification via de Chimera-server.')), { code: 'PS5_RESTORE_SERVER_REQUIRED' }); });
 ipcMain.handle('ps5-native-packages:restore-launch-status', () => { throw Object.assign(new Error('Observeer launch qualification via de Chimera-server.'), { code: 'PS5_RESTORE_SERVER_REQUIRED' }); });
 ipcMain.handle('ps5-native-packages:retained-launch-evidence', () => { throw Object.assign(new Error('Exporteer bewaard launchbewijs via de Chimera-server.'), { code: 'PS5_RESTORE_SERVER_REQUIRED' }); });
 ipcMain.handle('library:evidence:override', (_e, input)      => db.recordSemanticEvidence(input));
@@ -1870,7 +1952,7 @@ ipcMain.handle('db:clear-hashes', (_e, input = {}) => { requireExactConfirmation
 ipcMain.handle('db:export:sql', async () => {
   const { filePath } = await dialog.showSaveDialog(win, {
     title: 'Export DB as SQL',
-    defaultPath: `porkfolio_${Date.now()}.sql`,
+    defaultPath: `chimera_${Date.now()}.sql`,
     filters: [{ name: 'SQL', extensions: ['sql'] }],
   });
   if (!filePath) return null;
@@ -1881,7 +1963,7 @@ ipcMain.handle('db:export:sql', async () => {
 ipcMain.handle('db:export:csv', async (_e, { table }) => {
   const { filePath } = await dialog.showSaveDialog(win, {
     title: `Export ${table} as CSV`,
-    defaultPath: `porkfolio_${table}_${Date.now()}.csv`,
+    defaultPath: `chimera_${table}_${Date.now()}.csv`,
     filters: [{ name: 'CSV', extensions: ['csv'] }],
   });
   if (!filePath) return null;
@@ -1925,100 +2007,27 @@ async function dirSize(dir, _deadline) {
 // Async so file-system I/O doesn't block the main thread / UI.
 const ARCHIVE_EXTS = new Set(['.rar', '.zip', '.7z', '.tar', '.gz', '.bz2', '.xz', '.zst', '.001', '.002', '.003']);
 async function scanLocalBackups(backupPath) {
-  if (!fs.existsSync(backupPath)) return { found: [], newIds: [] };
-
-  db.beginBulkUpdate();
-  try {
-    db.purgeArchiveBackups();
-
-    const beforeIds      = new Set(db.listGames().map(g => g.game_id));
-    const foundIds       = new Set();
-    const backupsAtStart = db.listBackups();
-    const knownSizes     = new Map(backupsAtStart.map(b => [b.backup_path, b.size]));
-    const yield_         = () => new Promise(r => setImmediate(r));
-
-    try {
-      const entries = await fs.promises.readdir(backupPath, { withFileTypes: true });
-      for (const entry of entries) {
-        const full = path.join(backupPath, entry.name);
-        try {
-          if (entry.isDirectory()) {
-            const m = entry.name.match(/([A-Z]{4}\d{5})/);
-            if (m) {
-              const game_id = m[1];
-              const size = knownSizes.has(full) ? knownSizes.get(full) : await dirSize(full);
-              db.upsertGameMinimal(game_id);
-              db.upsertBackup({ game_id, backup_path: full, size, backup_type: 'folder' });
-              foundIds.add(game_id);
-            }
-          } else if (entry.isFile()) {
-            const ext = path.extname(entry.name).toLowerCase();
-            if (ARCHIVE_EXTS.has(ext)) continue;
-            const m = entry.name.match(/([A-Z]{4}\d{5})/);
-            if (m) {
-              const game_id = m[1];
-              let size;
-              if (knownSizes.has(full)) {
-                size = knownSizes.get(full);
-              } else {
-                try { size = (await fs.promises.stat(full)).size; } catch (_) { continue; }
-              }
-              db.upsertGameMinimal(game_id);
-              const extType = ext.slice(1) || 'pkg';
-              db.upsertBackup({ game_id, backup_path: full, size, backup_type: extType });
-              foundIds.add(game_id);
-            }
-          }
-        } catch (entryErr) {
-          log.warn(`[LocalScan] Skipped entry "${entry.name}": ${entryErr.message}`);
-        }
-        await yield_(); // let event loop breathe between each game entry
-      }
-    } catch (e) {
-      log.error('[LocalScan]', e.message);
-    }
-
-    // Prune stale local backup entries whose path falls under this source folder
-    // but no longer exist on disk. Use existsSync (same as original) — fs.promises.access
-    // can throw for network errors / permission issues and would falsely delete valid backups.
-    const rootPrefix = backupPath.replace(/[\\/]+$/, '').toLowerCase() + path.sep;
-    let removedCount = 0;
-    for (const b of backupsAtStart) {
-      if (b.source === 'backpork') continue;
-      if (!b.backup_path.toLowerCase().startsWith(rootPrefix)) continue;
-      if (!fs.existsSync(b.backup_path)) {
-        db.deleteBackup(b.id);
-        log.info(`[LocalScan] Removed stale backup: ${b.backup_path}`);
-        removedCount++;
-      }
-      await yield_();
-    }
-    db.syncBackedUpFlags();
-    db.pruneOrphanScanGames();
-
-    const found  = [...foundIds];
-    const newIds = found.filter(id => !beforeIds.has(id));
-    log.info(`[LocalScan] ${found.length} game(s) found, ${newIds.length} new${removedCount ? `, ${removedCount} stale removed` : ''}`);
-    return { found, newIds };
-  } finally {
-    db.endBulkUpdate();
-  }
+  const { scanLocalLibraries } = require('./src/services/local-library-scanner');
+  const previous = new Set(db.runQuery('SELECT DISTINCT t.title_id FROM local_copies lc JOIN titles t ON t.id=lc.title_id').map(row => row.title_id));
+  const result = await scanLocalLibraries({ roots: [backupPath], db, logger: log });
+  return { ...result, newIds: result.found.filter(id => !previous.has(id)) };
 }
 
 ipcMain.handle('local:scan-backups', async () => {
   const scanBps = store.get('backupPaths', null) || (store.get('backupPath', '') ? [store.get('backupPath', '')] : []);
   if (!scanBps.length) throw new Error('No game source folders configured. Add one in Settings \u2192 Game Source Folders.');
-  let allFound = [], allNewIds = [];
+  let allFound = [], allNewIds = [], coverage = [];
   for (const bp of scanBps) {
     if (!bp) continue;
-    const { found, newIds } = await scanLocalBackups(bp);
+    const { found, newIds, scan_root_coverage } = await scanLocalBackups(bp);
+    coverage.push(...scan_root_coverage);
     allFound   = [...allFound,   ...found];
     allNewIds  = [...allNewIds,  ...newIds];
   }
   const uniqueFound  = [...new Set(allFound)];
   const uniqueNewIds = [...new Set(allNewIds)];
   queueProsperoFetch(uniqueFound);
-  return { success: true, total: uniqueFound.length, added: uniqueNewIds.length };
+  return { success: coverage.length > 0 && coverage.every(item => item.coverage_state === 'complete'), coverage: coverage.length && coverage.every(item => item.coverage_state === 'complete') ? 'complete' : 'partial', scan_root_coverage: coverage, total: uniqueFound.length, added: uniqueNewIds.length };
 });
 
 // ── Prospero force-fetch (renderer can request a specific game) ───────────────
@@ -2260,7 +2269,7 @@ ipcMain.handle('ftp:install-pfs', async (_e, { game_id, localPath, remotePath, d
   const requiredBytes = localStat.isDirectory() ? await dirSize(localPath) : localStat.size;
   if (destinationVolumeId != null && destinationVolumeId !== '') {
     remotePath = require('./src/services/install-destination-service')
-      .createInstallDestinationService({ inventory: require('./src/services/storage-inventory-service').createStorageInventoryService({ db }) })
+      .createInstallDestinationService({ inventory: require('./src/services/storage-inventory-service').createStorageInventoryService({ db }), compatibility: desktopCompatibilityContext().guidance,consoleProfileId:'legacy-console' })
       .resolveForExecution({ volumeId: destinationVolumeId, requiredBytes, titleId: game_id }).suggestedRemotePath;
   } else if (expertRawPath !== true) {
     throw new Error('Select a semantic destination volume. Raw paths require Expert mode.');
@@ -2308,6 +2317,14 @@ ipcMain.handle('dialog:select-folder', async () => {
     properties: ['openDirectory'],
   });
   return filePaths?.[0] || null;
+});
+ipcMain.handle('dialog:select-ps5-package', async () => {
+  const { filePaths, canceled } = await dialog.showOpenDialog(win, {
+    title: 'Select finalized PS5 FIH package',
+    filters: [{ name: 'PS5 finalized package', extensions: ['pkg'] }],
+    properties: ['openFile'],
+  });
+  return canceled ? null : (filePaths?.[0] || null);
 });
 
 // ── Helper: recursively collect all files in a directory ────────────────────
@@ -2396,7 +2413,7 @@ ipcMain.handle('hash:add', (_e, { game_id, file_hash, file_size, backup_path, ha
 ipcMain.handle('hash:export', async () => {
   const { filePath } = await dialog.showSaveDialog(win, {
     title: 'Export Hash Database',
-    defaultPath: `porkfolio_hashes_${Date.now()}.json`,
+    defaultPath: `chimera_hashes_${Date.now()}.json`,
     filters: [{ name: 'JSON', extensions: ['json'] }],
   });
   if (!filePath) return null;
@@ -2759,9 +2776,11 @@ ipcMain.handle('payload:list-remote', async () => {
   return list;
 });
 
-ipcMain.handle('payload:push', (_e, { local_path, filename }) => {
+ipcMain.handle('payload:push', (_e, { local_path, filename, target }) => {
   if (!ftp.isConnected() && !ftp.hasCredentials()) throw new Error('Not connected to FTP. Connect to your PS5 first.');
-  const remotePath = store.get('payload.remotePath', '/data/payloads/');
+  if (target !== undefined && target !== 'startup') throw new Error('Unknown payload target.');
+  // Same rule as the server: 'startup' copies into the autoloader folder, nothing else is reachable.
+  const remotePath = target === 'startup' ? '/data/ps5_autoloader/' : store.get('payload.remotePath', '/data/payloads/');
   return transferMgr.enqueue('upload', {
     label:      `Payload → ${filename}`,
     localPath:  local_path,
@@ -2788,63 +2807,6 @@ ipcMain.handle('payload:delete-local', (_e, input = {}) => {
     db.deletePayloadFile(id);
   }
   return { success: true };
-});
-
-// ── System View ───────────────────────────────────────────────────────────────
-
-function _openSystemViewPopout(videoId, audioId, resolution) {
-  if (systemViewPopup && !systemViewPopup.isDestroyed()) {
-    systemViewPopup.focus();
-    return { success: true, focused: true };
-  }
-  systemViewPopup = new BrowserWindow({
-    width:     1280,
-    height:    720,
-    minWidth:  640,
-    minHeight: 360,
-    backgroundColor: '#000',
-    title: 'System View — Porkfolio',
-    webPreferences: {
-      contextIsolation: true,
-      nodeIntegration:  false,
-    },
-  });
-  systemViewPopup.loadFile(
-    path.join(__dirname, 'renderer', 'system-view.html'),
-    { query: { videoId: videoId || '', audioId: audioId || '', resolution: resolution || '' } }
-  );
-  systemViewPopup.on('closed', () => {
-    systemViewPopup = null;
-    win?.webContents.send('system-view:popout-closed');
-  });
-  return { success: true };
-}
-
-ipcMain.handle('system-view:open-popout', (_e, { videoId, audioId, resolution } = {}) =>
-  _openSystemViewPopout(videoId, audioId, resolution)
-);
-
-ipcMain.handle('system-view:pick-save', async (_e, { defaultPath, filters = [] } = {}) => {
-  const { canceled, filePath } = await dialog.showSaveDialog(win, { defaultPath, filters });
-  return { canceled: !!canceled, filePath: filePath || '' };
-});
-
-ipcMain.handle('system-view:write-file', async (_e, { filePath, buffer }) => {
-  if (!filePath) throw new Error('filePath is required');
-  await fs.promises.writeFile(filePath, Buffer.from(new Uint8Array(buffer)));
-  return { ok: true };
-});
-
-ipcMain.handle('system-view:append-file', async (_e, { filePath, buffer }) => {
-  if (!filePath) throw new Error('filePath is required');
-  await fs.promises.appendFile(filePath, Buffer.from(new Uint8Array(buffer)));
-  return { ok: true };
-});
-
-ipcMain.handle('system-view:delete-file', async (_e, { filePath }) => {
-  if (!filePath) return { ok: true };
-  await fs.promises.unlink(filePath).catch(() => {});
-  return { ok: true };
 });
 
 // ── XAvatar PS5 management ────────────────────────────────────────────────────
@@ -2919,28 +2881,18 @@ ipcMain.handle('autoloader:list', async () => {
   return ftp.listDir(AUTOLOADER_DIR);
 });
 
+// Same safe read/save as the server: a failed read is an error, a save must match what was loaded,
+// and the previous list is kept before it is replaced.
+let autoloaderFile = null;
+const desktopAutoloader = () => (autoloaderFile ||= createAutoloaderFile({ ftp, remoteFile: AUTOLOADER_FILE, tmpDir: os.tmpdir(), backupDir: path.join(app.getPath('userData'), 'autoload-previous') }));
 ipcMain.handle('autoloader:read', async () => {
   if (!ftp.isConnected() && !ftp.hasCredentials()) throw new Error('Not connected to FTP. Connect to your PS5 first.');
-  const tmpPath = path.join(os.tmpdir(), `pork-autoload-${Date.now()}.txt`);
-  try {
-    await ftp.downloadFile(AUTOLOADER_FILE, tmpPath);
-    const content = await fs.promises.readFile(tmpPath, 'utf8');
-    await fs.promises.unlink(tmpPath).catch(() => {});
-    return content;
-  } catch (_) {
-    return null; // autoload.txt may not exist yet
-  }
+  return desktopAutoloader().read();
 });
 
-ipcMain.handle('autoloader:save', async (_e, { content }) => {
+ipcMain.handle('autoloader:save', async (_e, { content, expected } = {}) => {
   if (!ftp.isConnected() && !ftp.hasCredentials()) throw new Error('Not connected to FTP. Connect to your PS5 first.');
-  const tmpPath = path.join(os.tmpdir(), `pork-autoload-save-${Date.now()}.txt`);
-  await fs.promises.writeFile(tmpPath, content, 'utf8');
-  try {
-    await ftp.uploadFile(tmpPath, AUTOLOADER_FILE);
-  } finally {
-    await fs.promises.unlink(tmpPath).catch(() => {});
-  }
+  await desktopAutoloader().write(content, expected);
   return { ok: true };
 });
 

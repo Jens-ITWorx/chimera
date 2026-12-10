@@ -37,3 +37,16 @@ preload.js
 donation-preload.js
 STATUS.md
 errors.json
+# Local scratch and documentation are not part of the runtime image.
+chimera.zip
+.tmp-*
+.autonomy-runtime
+artifacts
+docs
+# The PS5 app is built inside the image; local build output and caches stay out.
+companion/ps5/.deps
+companion/ps5/.local
+companion/ps5/build
+companion/ps5/dist
+build/companion
+/.cache/

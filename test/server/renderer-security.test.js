@@ -150,5 +150,6 @@ test('mobile navigation exposes its state to assistive technology', () => {
 
   assert.match(html, /id="mobile-nav-toggle"[^>]*aria-controls="sidebar"[^>]*aria-expanded="false"/);
   assert.match(state, /setAttribute\('aria-expanded', String\(isOpen\)\)/);
-  assert.match(state, /isOpen \? 'Close navigation' : 'Open navigation'/);
+  assert.match(state, /isOpen \? 'navigation\.mobile\.close' : 'navigation\.mobile\.open'/);
+  assert.match(state, /sidebar\.inert = narrow/);
 });

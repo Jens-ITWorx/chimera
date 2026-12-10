@@ -330,10 +330,18 @@ $osf = Find-OSFMountCom
 
 [string]$DriveLetter = ""
 [string]$MountPoint = ""
+[bool]$MountAttempted = $false
 [bool]$Mounted = $false
 [bool]$LeaveMounted = $CreateEmptyAndMount.IsPresent
 
+function Assert-NotCancelled {
+  if ($env:SHADOWBATCH_CANCEL_FILE -and (Test-Path -LiteralPath $env:SHADOWBATCH_CANCEL_FILE)) {
+    throw "Conversion cancelled."
+  }
+}
+
 try {
+  Assert-NotCancelled
   $DriveLetter = Get-FreeDriveLetter
   $MountPoint = "${DriveLetter}:"
 
@@ -342,6 +350,7 @@ try {
   } else {
     Write-Host "[1/4] Creating & mounting the image via OSFMount as a logical volume on $MountPoint ..."
   }
+  $MountAttempted = $true
   $out = & $osf -a -t file -f $ImagePath -s $osfSizeArg -m $MountPoint -o rw,rem 2>&1
   Write-Host ($out | Out-String).Trim()
   if ($LASTEXITCODE -ne 0) { throw "osfmount.com failed with exit code $LASTEXITCODE." }
@@ -349,6 +358,7 @@ try {
   if (-not (Wait-ForLogicalDrive -driveLetter $DriveLetter -timeoutSeconds 20)) {
     throw "Mounted drive $MountPoint did not appear in time."
   }
+  Assert-NotCancelled
 
   $dest = "${DriveLetter}:\"
   if ($CreateEmptyAndMount) {
@@ -362,6 +372,7 @@ try {
 
   Write-Host "[2/4] Formatting $dest as exFAT (cluster=$TargetClusterSize, label='$Label') via format.com ..."
   Invoke-FormatVolume -driveLetter $DriveLetter -clusterSize $TargetClusterSize -label $Label
+  Assert-NotCancelled
 
   if (-not (Test-Path $dest)) { throw "Drive $dest is not accessible after formatting." }
 
@@ -373,8 +384,24 @@ try {
     "/NFL", "/NDL",
     "/ETA"
   )
-  & robocopy.exe @roboArgs
-  $robocopyExitCode = $LASTEXITCODE
+  if ($env:SHADOWBATCH_CANCEL_FILE) {
+    # Keep the PowerShell owner alive so its finally block can dismount the image.
+    # The source can contain spaces. A trailing dot keeps the destination rooted.
+    $roboArgs[0] = '"' + $SourceDir + '"'
+    $roboArgs[1] = $dest + '.'
+    $copy = Start-Process -FilePath 'robocopy.exe' -ArgumentList $roboArgs -NoNewWindow -PassThru
+    try {
+      while (-not $copy.WaitForExit(250)) { Assert-NotCancelled }
+      $robocopyExitCode = $copy.ExitCode
+    } finally {
+      if (-not $copy.HasExited) { $copy.Kill(); $copy.WaitForExit() }
+      $copy.Dispose()
+    }
+    Assert-NotCancelled
+  } else {
+    & robocopy.exe @roboArgs
+    $robocopyExitCode = $LASTEXITCODE
+  }
   if ($robocopyExitCode -gt 7) { throw "robocopy failed. Exit code: $robocopyExitCode" }
 
   Write-Host "[4/4] Done. Dismounting OSFMount volume..."
@@ -391,8 +418,11 @@ finally {
     }
 
     if (-not (Dismount-OsfVolume -osfPath $osf -mountPoint $MountPoint -maxAttempts 6)) {
-      Write-Warning "Failed to dismount OSFMount volume ($MountPoint): access denied or volume busy."
+      throw "Failed to dismount OSFMount volume ($MountPoint): access denied or volume busy."
     }
+  }
+  if ($env:SHADOWBATCH_DISMOUNT_RECEIPT -and -not $LeaveMounted -and (-not $MountAttempted -or $Mounted)) {
+    [IO.File]::WriteAllText($env:SHADOWBATCH_DISMOUNT_RECEIPT, 'released')
   }
 }
 

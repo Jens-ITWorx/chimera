@@ -44,7 +44,7 @@ test('missing copy remains visible and exact restore action targets its concrete
       { id: 42, deviceId: 'B', volumeId: 'usb', relativePath: 'PPSA00001', availabilityState: 'unavailable', integrityState: 'unknown' }
     ]
   }]);
-  const renderer = fs.readFileSync(path.join(__dirname, '..', '..', 'renderer', 'modules', 'backups.js'), 'utf8');
+  const renderer = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'renderer', 'backups.js'), 'utf8');
 
   assert.equal(rows.length, 2);
   assert.equal(rows[1].missing, true);

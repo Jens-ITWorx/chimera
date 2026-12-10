@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Chimera</string>
+    <string name="change_server">Serveradres</string>
+    <string name="server_hint">https://chimera.example.org</string>
+    <string name="connect">Open Chimera</string>
+    <string name="reload">Opnieuw laden</string>
+    <string name="home">Startpagina van Chimera</string>
+    <string name="wake_ps5">PS5 uit ruststand halen</string>
+    <string name="invalid_server">Vul het HTTPS-adres van je Chimera-server in.</string>
+    <string name="connection_failed">Chimera is onbereikbaar. Controleer het serveradres en je verbinding.</string>
+    <string name="tls_failed">Android kon het certificaat van de server niet verifiëren.</string>
+    <string name="redirect_blocked">Chimera stuurde je naar een andere server. Controleer het opgeslagen adres.</string>
+    <string name="browser_missing">Er is geen browser beschikbaar om deze link te openen.</string>
+    <string name="check_update">Controleren op updates</string>
+    <string name="update_title">Update beschikbaar</string>
+    <string name="update_message">Chimera %1$s is beschikbaar (geïnstalleerd: %2$s).</string>
+    <string name="update_now">Bijwerken</string>
+    <string name="update_later">Later</string>
+    <string name="update_unpublished">Deze server heeft geen Android-update gepubliceerd.</string>
+    <string name="update_current">Chimera is up-to-date.</string>
+    <string name="update_downloading">Chimera %1$s wordt gedownload…</string>
+    <string name="update_check_failed">Kon nu niet controleren op updates.</string>
+    <string name="setup_title">Verbind met Chimera</string>
+    <string name="setup_detail">Voer het HTTPS-adres van je Chimera-server in om je bibliotheek te openen.</string>
+    <string name="connection_title">Chimera openen lukt niet</string>
+    <string name="retry_connection">Opnieuw proberen</string>
+    <string name="loading_chimera">Chimera wordt geladen</string>
+    <string name="server_failed">De Chimera-server gaf een fout terug. Probeer het zo opnieuw.</string>
+    <string name="files_unavailable">Er is geen app om bestanden te kiezen.</string>
+    <string name="download_in_browser">Open Chimera in je browser om dit bestand te downloaden.</string>
+    <string name="download_started">%1$s wordt gedownload…</string>
+</resources>

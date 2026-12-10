@@ -1209,7 +1209,7 @@ function registerFunctionalModules({ register, db, ftp, settings, secrets, paths
         fs.writeFileSync(local, data, { mode: 0o600 });
         staged.push({ name, path: local });
       }
-      broadcast('bdjbgen:progress', { stage: 'prepare', message: 'De BDJB-werkmap wordt voorbereid.', percent: 10 });
+      broadcast('bdjbgen:progress', { stage: 'prepare', message: L('Preparing the BD-JB files.', 'De BDJB-werkmap wordt voorbereid.'), percent: 10 });
       const prepared = await prepareBdjbWorkspace({
         templateDir: path.join(appRoot, 'build', 'bdjb-template'),
         workspaceDir,

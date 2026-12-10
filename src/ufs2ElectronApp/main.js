@@ -3,8 +3,10 @@
 const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const path = require('path');
 const fs   = require('fs');
-const cp   = require('child_process');
+const { pipeline } = require('node:stream/promises');
+const { runConverter } = require('./converter-process');
 const net  = require('net');
+const { withOutputFile } = require(app.isPackaged ? path.join(process.resourcesPath, 'output-file.js') : '../core/output-file');
 
 // ── Paths ─────────────────────────────────────────────────────────────────────
 
@@ -115,7 +117,8 @@ function listSubdirs(dir) {
 // Uses fs.stat (not lstat) to follow Windows junctions and symlinks — PS5 game
 // folders often use junction points for Image0/, Image1/, etc., which Dirent
 // reports as non-directory (isSymbolicLink), causing them to be treated as files.
-async function collectFiles(dir, base = dir) {
+async function collectFiles(dir, base = dir, signal) {
+  signal?.throwIfAborted();
   const results = [];
   let entries;
   try {
@@ -126,6 +129,7 @@ async function collectFiles(dir, base = dir) {
     return results;
   }
   for (const e of entries) {
+    signal?.throwIfAborted();
     const full = path.join(dir, e.name);
     // e.isDirectory() is lstat-based — misses junctions, symlinks, and reparse
     // points that point to directories. Only regular files have e.isFile()===true;
@@ -140,7 +144,7 @@ async function collectFiles(dir, base = dir) {
       }
     }
     if (isDir) {
-      results.push(...await collectFiles(full, base));
+      results.push(...await collectFiles(full, base, signal));
     } else {
       results.push({ src: full, rel: path.relative(base, full) });
     }
@@ -152,9 +156,8 @@ async function collectFiles(dir, base = dir) {
 // not just after each file completes. This prevents the UI from appearing frozen
 // while a large file (multi-GB) is mid-copy.
 // onProgress({ file, index, total, bytesDone, bytesTotal }) — called on every chunk.
-// If getCancelled() returns true, the current stream is destroyed and 'Cancelled' is thrown.
-async function copyDirWithProgress(srcDir, destDir, { onProgress, getCancelled } = {}) {
-  const files = await collectFiles(srcDir);
+async function copyDirWithProgress(srcDir, destDir, { onProgress, signal } = {}) {
+  const files = await collectFiles(srcDir, srcDir, signal);
   let bytesDone  = 0;
   let bytesTotal = 0;
   const sizes = await Promise.all(files.map(f =>
@@ -163,34 +166,17 @@ async function copyDirWithProgress(srcDir, destDir, { onProgress, getCancelled }
   sizes.forEach(s => { bytesTotal += s; });
 
   for (let i = 0; i < files.length; i++) {
-    if (getCancelled?.()) throw new Error('Cancelled');
+    signal?.throwIfAborted();
     const { src, rel } = files[i];
     const dest = path.join(destDir, rel);
     await fs.promises.mkdir(path.dirname(dest), { recursive: true });
 
-    // Stream each file so we get chunk-level byte progress
-    await new Promise((resolve, reject) => {
-      const rs = fs.createReadStream(src);
-      const ws = fs.createWriteStream(dest);
-
-      rs.on('data', chunk => {
-        bytesDone += chunk.length;
-        onProgress?.({ file: rel, index: i + 1, total: files.length, bytesDone, bytesTotal });
-        // Check cancel mid-file — destroy both streams
-        if (getCancelled?.()) {
-          rs.destroy();
-          ws.destroy(new Error('Cancelled'));
-        }
-      });
-
-      rs.on('error', reject);
-      ws.on('error', err => {
-        rs.destroy();
-        reject(err);
-      });
-      ws.on('close', resolve);
-      rs.pipe(ws);
+    const stream = fs.createReadStream(src);
+    stream.on('data', chunk => {
+      bytesDone += chunk.length;
+      onProgress?.({ file: rel, index: i + 1, total: files.length, bytesDone, bytesTotal });
     });
+    await pipeline(stream, fs.createWriteStream(dest), { signal });
   }
   return { files: files.length, bytes: bytesDone };
 }
@@ -287,48 +273,30 @@ function parseUfs2Progress(text) {
 }
 
 // onProgress: optional callback({ toolPct, filesNow, filesTotal, bytesNow, bytesTotal })
-function runUfs2(args, { onData, onProgress } = {}) {
-  return new Promise((resolve, reject) => {
-    const toolPath = getToolPath();
-    if (!toolPath || !fs.existsSync(toolPath)) {
-      return reject(new Error(
-        toolPath
-          ? `UFS2Tool not found at: ${toolPath}`
-          : 'UFS2Tool path not configured. Set it in Settings first.'
-      ));
-    }
-    const proc = cp.spawn(toolPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    const out  = [];
-    const handleChunk = (d) => {
-      const s = d.toString();
-      out.push(s);
-      onData?.(s);
-      const parsed = parseUfs2Progress(s);
-      if (parsed) onProgress?.(parsed);
-    };
-    proc.stdout.on('data', handleChunk);
-    proc.stderr.on('data', handleChunk);
-    proc.on('error', reject);
-    proc.on('close', code => {
-      const text = out.join('');
-      if (code === 0) resolve(text);
-      else reject(new Error(`UFS2Tool exited ${code}: ${text.slice(0, 300)}`));
-    });
-  });
+function runUfs2(args, { onData, onProgress, signal } = {}) {
+  const toolPath = getToolPath();
+  if (!toolPath || !fs.existsSync(toolPath)) {
+    throw new Error(toolPath ? `UFS2Tool not found at: ${toolPath}` : 'UFS2Tool path not configured. Set it in Settings first.');
+  }
+  return runConverter(toolPath, args, { signal, onData(text) {
+    onData?.(text);
+    const parsed = parseUfs2Progress(text);
+    if (parsed) onProgress?.(parsed);
+  } });
 }
 
 // PS5 makefs: UFS2Tool.exe makefs -S 4096 -t ffs -o version=2,minfree=0,softupdates=0,optimization=space <out> <in>
-function makefPS5(inputDir, outputFile, { onData, onProgress } = {}) {
+function makefPS5(inputDir, outputFile, options) {
   return runUfs2([
     'makefs', '-S', '4096', '-t', 'ffs',
     '-o', 'version=2,minfree=0,softupdates=0,optimization=space',
     outputFile, inputDir,
-  ], { onData, onProgress });
+  ], options);
 }
 
 // PS5 newfs: UFS2Tool.exe newfs -D <dir> <out>
-function newfsPS5(inputDir, outputFile, { onData, onProgress } = {}) {
-  return runUfs2(['newfs', '-D', inputDir, outputFile], { onData, onProgress });
+function newfsPS5(inputDir, outputFile, options) {
+  return runUfs2(['newfs', '-D', inputDir, outputFile], options);
 }
 
 // ── ExFAT image runner ───────────────────────────────────────────────────────
@@ -337,54 +305,28 @@ function newfsPS5(inputDir, outputFile, { onData, onProgress } = {}) {
 //   • New-OsfExfatImage.ps1 must be in the same folder as make_image.bat
 //   • OSFMount installed (https://www.osforensics.com/tools/mount-disk-images.html)
 //   • Administrator elevation (guaranteed by launch_ufs2electron.bat)
-function runExfatTool(outputFile, inputDir, { onData } = {}) {
-  return new Promise((resolve, reject) => {
-    const toolDir = getExfatToolPath();
-    if (!toolDir || !fs.existsSync(toolDir)) {
-      return reject(new Error(
-        toolDir
-          ? `ExFAT tool folder not found: ${toolDir}`
-          : 'ExFAT tool folder not configured. Set it in Settings first.'
-      ));
-    }
-    const batPath  = path.join(toolDir, 'make_image.bat');
-    const psScript = path.join(toolDir, 'New-OsfExfatImage.ps1');
-    if (!fs.existsSync(batPath)) {
-      return reject(new Error(`make_image.bat not found in folder: ${toolDir}`));
-    }
-    if (!fs.existsSync(psScript)) {
-      return reject(new Error(
-        `New-OsfExfatImage.ps1 not found in folder: ${toolDir}`
-      ));
-    }
-    fs.mkdirSync(path.dirname(outputFile), { recursive: true });
-    // Use cwd=toolDir so we call make_image.bat by its plain relative name —
-    // this avoids cmd.exe mis-parsing a space-containing full path.
-    // Node.js will quote outputFile/inputDir automatically when they contain spaces.
-    const proc = cp.spawn(
-      'cmd.exe',
-      ['/c', 'make_image.bat', outputFile, inputDir],
-      {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        cwd:   toolDir,
-      }
-    );
-    const out = [];
-    const handleChunk = (d) => {
-      const s = d.toString();
-      out.push(s);
-      onData?.(s);
-      // TODO: parse ExFAT progress lines once format is known
-    };
-    proc.stdout.on('data', handleChunk);
-    proc.stderr.on('data', handleChunk);
-    proc.on('error', reject);
-    proc.on('close', code => {
-      const text = out.join('');
-      if (code === 0) resolve(text);
-      else reject(new Error(`make_image.bat exited ${code}:\n${text.slice(0, 400)}`));
+async function runExfatTool(outputFile, inputDir, { onData, signal } = {}) {
+  const toolDir = getExfatToolPath();
+  for (const required of ['make_image.bat', 'New-OsfExfatImage.ps1']) {
+    if (!toolDir || !fs.existsSync(path.join(toolDir, required))) throw new Error(`ExFAT tool requires ${required}. Set its folder in Settings.`);
+  }
+  const cancelFile = outputFile + '.cancel';
+  const cleanupFile = outputFile + '.dismounted';
+  if (signal.aborted) throw new Error('Cancelled');
+  try {
+    await runConverter('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+      path.join(toolDir, 'New-OsfExfatImage.ps1'), '-ImagePath', outputFile, '-SourceDir', inputDir], {
+      cwd: toolDir, onData, signal,
+      env: { ...process.env, SHADOWBATCH_CANCEL_FILE: cancelFile, SHADOWBATCH_DISMOUNT_RECEIPT: cleanupFile },
+      // The wrapper owns the mounted image. It must reach its dismount block.
+      onCancel: () => fs.writeFileSync(cancelFile, ''),
     });
-  });
+  } finally {
+    const receipt = await fs.promises.readFile(cleanupFile, 'utf8').catch(() => null);
+    if (receipt !== 'released') {
+      throw Object.assign(new Error('ExFAT dismount unverified. Staging retained at ' + path.dirname(outputFile)), { retainStaging: true });
+    }
+  }
 }
 
 // ── PS5 Notifications (CustomPSNotify) ───────────────────────────────────────
@@ -427,6 +369,7 @@ const jobs = new Map();  // id → job
 */
 
 let isProcessing = false;
+let quitAfterWorker = false;
 let queuePaused   = true;    // waits for user to click "Go!!" before processing begins
 
 function setQueuePaused(val) {
@@ -446,8 +389,9 @@ function serializeJob(job) {
     output_file:    job.output_file,
     mode:           job.mode || 'ffpkg',
     status:         job.status,
-    progress:       { ...job.progress },
+    progress:       { ...job.progress, phase: job.status === 'running' && job._cancelled ? 'Cancelling…' : job.progress.phase },
     error:          job.error,
+    canCancel:      !job._cancelled && !job._publishing && ['queued', 'running'].includes(job.status),
     createdAt:      job.createdAt,
     startedAt:      job.startedAt,
     completedAt:    job.completedAt,
@@ -466,6 +410,7 @@ function enqueueJob({ game_id, game_path, backpork_path, firmware_label, output_
     startedAt:   null,
     completedAt: null,
     _cancelled:  false,
+    _stop:       new AbortController(),
   };
   jobs.set(id, job);
   sendJobUpdate(job);
@@ -485,11 +430,13 @@ function tickQueue() {
   isProcessing = true;
   runJob(next).finally(() => {
     isProcessing = false;
-    tickQueue();
+    if (quitAfterWorker) app.quit();
+    else tickQueue();
   });
 }
 
 async function runJob(job) {
+  const signal = job._stop.signal;
   job.status    = 'running';
   job.startedAt = Date.now();
   sendJobUpdate(job);
@@ -500,9 +447,12 @@ async function runJob(job) {
   };
 
   const workerBase = settings.tempWorkerDir || app.getPath('temp');
-  const workerDir  = path.join(workerBase, `ufs2_job_${job.id}_${job.game_id}`);
+  let workerDir;
 
   try {
+    await fs.promises.mkdir(workerBase, { recursive: true });
+    workerDir = await fs.promises.mkdtemp(path.join(workerBase, 'ufs2_job_'));
+    job._workerDir = workerDir;
     // ── Phase 1: Copy game to temp_worker ─────────────────────────────────
     job.progress.phase   = 'Copying game — enumerating files…';
     job.progress.percent = 5;
@@ -512,7 +462,6 @@ async function runJob(job) {
     if (settings.psNotifyOnCopyStart) sendPSNotify(`${job.game_id} started copying`, job.firmware_label ? `Patch: ${job.firmware_label}` : undefined);
 
     if (job._cancelled) throw new Error('Cancelled');
-    fs.mkdirSync(workerDir, { recursive: true });
 
     // Throttle UI updates to at most once per 100 ms during copy
     let _lastUiMs = 0;
@@ -522,7 +471,7 @@ async function runJob(job) {
     };
 
     const cp1 = await copyDirWithProgress(job.game_path, workerDir, {
-      getCancelled: () => job._cancelled,
+      signal,
       onProgress: ({ index, total, bytesDone, bytesTotal }) => {
         // Phase 1 uses 5—35% of the overall bar; drive by bytes for smooth progress on large files
         const pct = 5 + Math.round((bytesTotal > 0 ? bytesDone / bytesTotal : index / total) * 30);
@@ -545,7 +494,7 @@ async function runJob(job) {
       _lastUiMs = 0;   // reset throttle for phase 2
 
       const cp2 = await copyDirWithProgress(job.backpork_path, workerDir, {
-        getCancelled: () => job._cancelled,
+        signal,
         onProgress: ({ index, total, bytesDone, bytesTotal }) => {
           // Phase 2 uses 35—50% of the overall bar; drive by bytes for smooth progress
           const pct = 35 + Math.round((bytesTotal > 0 ? bytesDone / bytesTotal : index / total) * 15);
@@ -582,36 +531,43 @@ async function runJob(job) {
       }
     };
 
-    if (isExfat) {
-      // ── ExFAT mode: make_image.bat ──────────────────────────────────────      // make_image.bat requires the source folder to be the game root
-      // containing eboot.bin directly. Verify before spawning.
-      const ebootPath = path.join(workerDir, 'eboot.bin');
-      if (!fs.existsSync(ebootPath)) {
-        throw new Error(
-          `ExFAT conversion failed: eboot.bin not found in the game root.\n` +
-          `Expected: ${ebootPath}\n` +
-          `The source game folder must contain eboot.bin at its root (not inside a subfolder).`
-        );
-      }      await runExfatTool(job.output_file, workerDir, { onData });
-      // TODO: parse ExFAT progress lines once output format is known
-    } else {
-      // ── FFPKG mode: UFS2Tool ────────────────────────────────────────────
-      // Parse UFS2Tool's verbose progress and map its 0–100% to bar range 50–95%.
-      // UFS2Tool emits: "  Adding files to image...  89% (68/69 files, 5.31 GiB/5.97 GiB)"
-      let _lastUfs2Ms = 0;
-      const onUfs2Progress = ({ toolPct, filesNow, filesTotal, bytesNow, bytesTotal }) => {
-        job.progress.percent = 50 + Math.round(toolPct * 0.45); // 50→95 %
-        job.progress.phase   = `Converting — ${toolPct}% (${filesNow}/${filesTotal} files, ${bytesNow} / ${bytesTotal})`;
-        const now = Date.now();
-        if (now - _lastUfs2Ms >= 150) { _lastUfs2Ms = now; sendJobUpdate(job); }
-      };
-      if (settings.ufs2Method === 'newfs') {
-        await newfsPS5(workerDir, job.output_file, { onData, onProgress: onUfs2Progress });
+    await withOutputFile(job.output_file, async stagedOutput => {
+      if (isExfat) {
+        // ── ExFAT mode: make_image.bat ──────────────────────────────────────      // make_image.bat requires the source folder to be the game root
+        // containing eboot.bin directly. Verify before spawning.
+        const ebootPath = path.join(workerDir, 'eboot.bin');
+        if (!fs.existsSync(ebootPath)) {
+          throw new Error(
+            `ExFAT conversion failed: eboot.bin not found in the game root.\n` +
+            `Expected: ${ebootPath}\n` +
+            `The source game folder must contain eboot.bin at its root (not inside a subfolder).`
+          );
+        }
+        await runExfatTool(stagedOutput, workerDir, { onData, signal });
+        // TODO: parse ExFAT progress lines once output format is known
       } else {
-        await makefPS5(workerDir, job.output_file, { onData, onProgress: onUfs2Progress });
+        // ── FFPKG mode: UFS2Tool ────────────────────────────────────────────
+        // Parse UFS2Tool's verbose progress and map its 0–100% to bar range 50–95%.
+        // UFS2Tool emits: "  Adding files to image...  89% (68/69 files, 5.31 GiB/5.97 GiB)"
+        let _lastUfs2Ms = 0;
+        const onUfs2Progress = ({ toolPct, filesNow, filesTotal, bytesNow, bytesTotal }) => {
+          job.progress.percent = 50 + Math.round(toolPct * 0.45); // 50→95 %
+          job.progress.phase   = `Converting — ${toolPct}% (${filesNow}/${filesTotal} files, ${bytesNow} / ${bytesTotal})`;
+          const now = Date.now();
+          if (now - _lastUfs2Ms >= 150) { _lastUfs2Ms = now; sendJobUpdate(job); }
+        };
+        if (settings.ufs2Method === 'newfs') {
+          await newfsPS5(workerDir, stagedOutput, { onData, onProgress: onUfs2Progress, signal });
+        } else {
+          await makefPS5(workerDir, stagedOutput, { onData, onProgress: onUfs2Progress, signal });
+        }
+        sendJobUpdate(job); // flush final UFS2 state
       }
-      sendJobUpdate(job); // flush final UFS2 state
-    }
+      if (job._cancelled) throw new Error('Cancelled');
+      job._publishing = true;
+      job.progress.phase = 'Publishing…';
+      sendJobUpdate(job);
+    });
     logLine(`[3/4] Conversion done.`);
 
     // ── Phase 4: Cleanup ──────────────────────────────────────────────────
@@ -619,7 +575,10 @@ async function runJob(job) {
     job.progress.percent = 95;
     sendJobUpdate(job);
     logLine(`[4/4] Removing temp worker: ${workerDir}`);
-    await fs.promises.rm(workerDir, { recursive: true, force: true });
+    try {
+      await fs.promises.rm(workerDir, { recursive: true, force: true });
+      job._workerDir = null;
+    } catch (error) { logLine('Temporary workspace retained: ' + error.message); }
     logLine(`[4/4] Done.`);
 
     job.progress.phase   = 'Complete';
@@ -630,15 +589,19 @@ async function runJob(job) {
     if (settings.psNotifyOnJobDone) sendPSNotify(`${job.game_id} finished`, path.basename(job.output_file));
 
   } catch (e) {
-    job.status    = job._cancelled ? 'cancelled' : 'error';
-    job.error     = e.message;
+    const cancelled = signal.aborted && (e === signal.reason || e.code === 'ABORT_ERR' || e.message === 'Cancelled');
+    job.error     = cancelled ? null : e.message;
     job.completedAt = Date.now();
-    logLine(`✗ ${e.message}`);
+    logLine(cancelled ? 'Cancelled.' : `✗ ${e.message}`);
     if (settings.psNotifyOnJobDone && !job._cancelled) sendPSNotify(`${job.game_id} failed`, e.message.slice(0, 80));
-    // try to clean worker dir even on failure
-    try { if (fs.existsSync(workerDir)) await fs.promises.rm(workerDir, { recursive: true, force: true }); } catch (_) {}
-    // try to remove any partial output file left by a failed conversion
-    try { if (job.output_file && fs.existsSync(job.output_file)) fs.unlinkSync(job.output_file); } catch (_) {}
+    if (workerDir) {
+      try {
+        await fs.promises.rm(workerDir, { recursive: true, force: true });
+        job._workerDir = null;
+      } catch (error) { logLine('Temporary workspace retained: ' + error.message); }
+    }
+    job.status = cancelled ? 'cancelled' : 'error';
+    job.progress.phase = job.status === 'cancelled' ? 'Cancelled' : 'Failed';
   }
 
   sendJobUpdate(job);
@@ -681,6 +644,12 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
+});
+app.on('before-quit', event => {
+  if (!isProcessing) return;
+  event.preventDefault();
+  quitAfterWorker = true;
+  setQueuePaused(true);
 });
 
 // ── IPC: Settings ─────────────────────────────────────────────────────────────
@@ -837,12 +806,17 @@ ipcMain.handle('queue:add-batch', (_e, items) => {
 
 ipcMain.handle('queue:cancel', (_e, { id }) => {
   const job = jobs.get(id);
-  if (!job) return { success: false };
+  if (!job || !['queued', 'running'].includes(job.status)) return { success: false };
+  if (job._publishing) return { success: false, error: 'Output is already being published.' };
+  if (job._cancelled) return { success: true };
   job._cancelled = true;
   if (job.status === 'queued') {
     job.status = 'cancelled';
-    sendJobUpdate(job);
+    job.completedAt = Date.now();
   }
+  job._stop.abort(new Error('Cancelled'));
+  job.progress.phase = job.status === 'cancelled' ? 'Cancelled' : 'Cancelling…';
+  sendJobUpdate(job);
   return { success: true };
 });
 
@@ -870,38 +844,18 @@ ipcMain.handle('queue:retry', (_e, { id }) => {
 });
 
 ipcMain.handle('queue:cleanup-temp', async () => {
-  const workerBase = settings.tempWorkerDir || app.getPath('temp');
-  let deletedDirs = 0, deletedFiles = 0;
+  let deletedDirs = 0;
   const errors = [];
-
-  // 1. Remove any leftover ufs2_job_* scratch directories in the worker base
-  try {
-    if (fs.existsSync(workerBase)) {
-      for (const name of fs.readdirSync(workerBase)) {
-        if (/^ufs2_job_/.test(name)) {
-          const full = path.join(workerBase, name);
-          try {
-            await fs.promises.rm(full, { recursive: true, force: true });
-            deletedDirs++;
-          } catch (e) { errors.push(`Could not delete ${full}: ${e.message}`); }
-        }
-      }
-    }
-  } catch (e) { errors.push(`Could not scan temp folder: ${e.message}`); }
-
-  // 2. Remove partial output files belonging to errored jobs
   for (const job of jobs.values()) {
-    if (job.status === 'error' && job.output_file) {
-      try {
-        if (fs.existsSync(job.output_file)) {
-          fs.unlinkSync(job.output_file);
-          deletedFiles++;
-        }
-      } catch (e) { errors.push(`Could not delete ${job.output_file}: ${e.message}`); }
-    }
+    if (!['done', 'error', 'cancelled'].includes(job.status) || !job._workerDir) continue;
+    const directory = job._workerDir;
+    try {
+      await fs.promises.rm(directory, { recursive: true, force: true });
+      job._workerDir = null;
+      deletedDirs++;
+    } catch (error) { errors.push('Could not delete ' + directory + ': ' + error.message); }
   }
-
-  return { deletedDirs, deletedFiles, errors };
+  return { deletedDirs, deletedFiles: 0, errors };
 });
 
 // ── IPC: Open paths in explorer ───────────────────────────────────────────────

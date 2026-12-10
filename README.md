@@ -1,130 +1,215 @@
 # Chimera
 
-**A self-hosted home for your PS4 and PS5 library, backups, and transfers.**
+**A self-hosted home for your PS4 and PS5 library, backups and transfers.**
 
-Use the browser dashboard to check your setup, see queued work, and find your games or backups. The Electron desktop app adds local tools where their prerequisites are available.
+Chimera keeps your game library, backup catalogue, transfer queue and console tools in one place. Run it as a protected browser app on a home server (Docker or Unraid), or as an Electron desktop app on Windows, macOS or Linux.
 
-[Try it locally](#try-the-source-locally) · [License and third-party notices](THIRD_PARTY_NOTICES.md)
+![Chimera dashboard showing server status, games, transfers and backups](docs/assets/chimera-overview.jpg)
 
-![Chimera overview showing server status, games, transfers and backups](docs/assets/chimera-overview.jpg)
+*First-run dashboard of a fresh installation without a connected console.*
 
-*First-run browser dashboard captured from the December 2026 server build in an isolated installation with a fresh account and no connected console. The source snapshot in this repository has its own revision recorded in the export manifest.*
+> Chimera is an independent project. It is not affiliated with or endorsed by Sony Interactive Entertainment. Use it only with consoles, games, backups and homebrew you are allowed to manage.
 
-## What it does
+## Contents
 
-| Area | Purpose |
+- [Features](#features)
+- [Quick start](#quick-start)
+- [Configuration](#configuration)
+- [What works without a console](#what-works-without-a-console)
+- [Safety model](#safety-model)
+- [Documentation](#documentation)
+- [Development](#development)
+- [Project layout](#project-layout)
+- [Security, contributing and license](#security-contributing-and-license)
+
+## Features
+
+| Area | What you get |
 |---|---|
-| Library | Inventory titles, metadata and locations across local roots and a configured console. |
-| Protection | Catalogue backups, verify hashes and preserve recovery evidence. |
-| Transfers | Track upload/download/install queues, retries, progress and completion states. |
-| Console | Observe explicitly configured services and require confirmation for sensitive operations. |
-| Media | Browse and export screenshots and clips. |
-| Payloads | Review source metadata, checksums, compatibility and manually initiated workflows. |
-| Remote Play | Coordinate a restricted local companion; the native client is installed separately. |
+| Library | Discover PS4 and PS5 titles, keep regional variants and manual metadata, and see where every copy lives: on the console, on local storage or in a backup. |
+| Backups | Catalogue backups, verify hashes, plan restores and keep rollback evidence. |
+| Transfers | Durable upload, download and install queues with progress, retry, resume and provenance. |
+| Console | Connect over FTP, check services, stage payloads and run console actions only after an explicit confirmation. |
+| PS5 app | A companion app on the PS5 that browses the library, follows activity and confirms installs from the TV. |
+| Media | Browse screenshots and clips, create previews, download media and optionally send it to a webhook. |
+| Payloads and homebrew | Curated source metadata, hash checks, conflict detection and staged payload workflows. |
+| Remote Play | Pair a restricted local helper that discovers, wakes, starts and monitors a native chiaki-ng session. |
+| Trophies | Read-only import of your trophy history from PSN or an export, plus clearly labelled local progression plans. There is no PSN write or sync client. |
+| Protection | Audit log for every changing action, scheduled maintenance, hash-verified replicas and a recovery vault. |
+| Desktop tools | xAvatar, save management, package inspection and conversion helpers where their native prerequisites are installed. |
 
-The server uses authentication, CSRF protection, an encrypted secret store and exact destructive confirmations. A queued transfer, an accepted upload and a verified installation are distinct states. Missing prerequisites do not make a feature operational.
+The interface is available in English (default) and Dutch.
 
-## Try the source locally
+## Quick start
 
-Requires **Node.js 24** and **npm 11**. The browser server is the simplest source-only entry point:
+### Docker (home server)
+
+Requirements: Docker with Compose, and an HTTPS reverse proxy for access from other devices.
 
 ```bash
-git clone https://github.com/Jens-ITWorx/chimera.git
+git clone <repository-url> chimera
 cd chimera
-npm ci --ignore-scripts
+cp .env.example .env
+
+# Secrets live outside the repository and outside the data folder.
+mkdir -p /secure/chimera-secrets
+openssl rand -base64 32 > /secure/chimera-secrets/master.key
+openssl rand -base64 48 > /secure/chimera-secrets/bootstrap.token
+
+# Edit .env: your HTTPS hostname, the two secret-file paths and your storage paths.
+docker compose config
+docker compose up --build -d
+```
+
+Open your HTTPS address, enter the one-time bootstrap token, create the administrator account and choose the storage folders Chimera may manage.
+
+Chimera refuses to listen on a network address unless the HTTPS setup is complete (`CHIMERA_PUBLIC_ORIGIN`, `CHIMERA_TRUST_PROXY=1` and secure cookies). See [docs/DOCKER.md](docs/DOCKER.md), [docs/HTTPS.md](docs/HTTPS.md) and, for Unraid, [docs/UNRAID.md](docs/UNRAID.md).
+
+Check that it is running:
+
+```bash
+docker compose ps
+curl http://127.0.0.1:1221/health/live
+curl http://127.0.0.1:1221/health/ready
+```
+
+`/health/ready` returns HTTP 503 with `setup-required` until the administrator exists. Neither endpoint checks the console connection.
+
+### Local server for evaluation
+
+Without a reverse proxy, bind to loopback only:
+
+```bash
+npm ci
 CHIMERA_DATA_DIR="$HOME/.local/share/chimera-evaluation" HOST=127.0.0.1 PORT=6967 npm run start:server
 ```
 
-Open `http://127.0.0.1:6967`, create the administrator when prompted and use a unique password. Server state is created outside tracked source in the application's configured data directory. For a disposable evaluation set `CHIMERA_DATA_DIR` to an empty directory. Native optional tools and Electron require their separate prerequisites; `--ignore-scripts` intentionally does not install their binaries.
-
-On Windows PowerShell, set the same local boundary explicitly:
+On Windows PowerShell:
 
 ```powershell
+npm ci
 $env:CHIMERA_DATA_DIR = Join-Path $env:LOCALAPPDATA "Chimera-evaluation"
 $env:HOST = "127.0.0.1"
 $env:PORT = "6967"
 npm run start:server
 ```
 
-The configured directory is persistent application state. Keep it outside Git and retain it when restarting the server.
+Then open <http://127.0.0.1:6967>.
 
-### Source-only container
-
-Create the external secret files and configure the HTTPS origin before starting the container:
+### Desktop app
 
 ```bash
-cp .env.example .env
-mkdir -p /secure/chimera
-openssl rand -base64 32 > /secure/chimera/master.key
-openssl rand -base64 32 > /secure/chimera/bootstrap.token
-sudo chown 1000:1000 /secure/chimera/master.key /secure/chimera/bootstrap.token
-sudo chmod 600 /secure/chimera/master.key /secure/chimera/bootstrap.token
-# Edit .env with your actual HTTPS origin and external secret paths.
-docker compose up --build -d
+npm ci
+npm start
 ```
 
-Open the configured HTTPS origin, enter the contents of the external bootstrap-token file in the first-run form, create the administrator and select the permitted storage roots. Compose maps `CHIMERA_BOOTSTRAP_TOKEN_PATH` to the container’s `CHIMERA_BOOTSTRAP_TOKEN_FILE`. Local loopback evaluation does not require this remote bootstrap token.
+First steps in the app:
 
-Local Compose file secrets keep host permissions. The image runs as UID 1000, so ensure it can read both mounted secret files; adapt the ownership/ACL for rootless Docker.
+1. Add the console address and FTP ports under **Settings → Connection**.
+2. Add one or more library or backup folders.
+3. Connect from the dashboard and run a scan.
+4. Review the preview and confirmation before any action that changes something.
 
-The public Compose example exposes only `127.0.0.1:6967`, persists application state in a named volume and runs as an unprivileged user. The container binds internally to all interfaces so that Docker port forwarding works; HTTPS origin, host and secret settings remain required. It does not mount your host libraries or bundle console payloads/native conversion tools. Start with an empty instance before configuring read-only library mounts.
+Windows 10/11 is the main target for Windows-only helpers. FFPKG/UFS2 and exFAT image tools are unavailable on platforms without their native prerequisites.
 
-For network access, use an HTTPS reverse proxy and configure `CHIMERA_PUBLIC_ORIGIN`, `CHIMERA_ALLOWED_HOSTS`, `CHIMERA_COOKIE_SECURE=1`, `CHIMERA_TRUST_PROXY=1`, a high-entropy master key file and a separate bootstrap-token file. Keep those files outside the repository. The server rejects an incomplete security boundary on non-loopback binds. Do not expose the plain HTTP evaluation port directly to the internet.
+## Configuration
 
-## Verify startup and preserve state
+All server settings come from environment variables; [.env.example](.env.example) lists them with safe example values.
+
+| Variable | Purpose |
+|---|---|
+| `CHIMERA_PUBLIC_ORIGIN` | The exact HTTPS address users open. |
+| `CHIMERA_ALLOWED_HOSTS` | Host names the server answers to. |
+| `CHIMERA_SECRET_KEY_PATH` | 32-byte master key (base64 or hex) that encrypts stored secrets. |
+| `CHIMERA_BOOTSTRAP_TOKEN_PATH` | One-time token for the first administrator login over the network. |
+| `CHIMERA_DATA_PATH` | Database, settings, encrypted secrets, logs and caches. |
+| `CHIMERA_*_PATH` | Mounted folders for downloads, backups, replicas, media, game libraries, payloads, imports and exports. |
+| `CHIMERA_HOST_PORT` | Host port mapped to the container (default `1221`). |
+
+Keep the data folder and the master key together in your own backups. Removing the Docker volume with `docker compose down -v` erases all state.
+
+## What works without a console
+
+You can try administrator setup, navigation, settings and local library features without a console. Console inventory, FTP transfers, media retrieval and console actions need a reachable console with compatible services.
+
+Remote Play uses a separately installed native client on the paired computer; Chimera coordinates it but does not stream video in the browser.
+
+## Safety model
+
+Chimera treats every step of a console action as a separate state:
+
+```text
+observe → plan → confirm → stage → accepted → installed → launch verified
+                         ↘ failure → rollback / recovery evidence
+```
+
+An accepted upload is not proof of installation, and an installation is not proof that the game starts. Changing actions keep their source hash, target, confirmation and rollback information. Expert server commands need a recent login and a time-limited expert grant.
+
+More detail: [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) and [docs/TROPHY_SCOPE.md](docs/TROPHY_SCOPE.md).
+
+## Documentation
+
+Start with the [documentation index](docs/README.md). The most used guides:
+
+- [Operator guide](docs/OPERATOR_GUIDE.md): setup, migrations and recovery
+- [Docker](docs/DOCKER.md), [Unraid](docs/UNRAID.md), [HTTPS](docs/HTTPS.md) and [deployment](docs/DEPLOYMENT.md)
+- [Data and backups](docs/DATA_AND_BACKUPS.md)
+- [Remote Play](docs/REMOTE_PLAY.md)
+- [User guide](docs/public/USER_GUIDE.md)
+
+Some operator documents are written in Dutch.
+
+## Development
+
+Requirements: Node.js 24 and npm 11. Docker is needed for container checks; a graphical session only for interactive Electron checks.
 
 ```bash
+npm ci
+npm run verify          # static checks and the full server test suite
+npm run test:browser    # Playwright browser smoke tests
 docker compose config
-docker compose ps
-docker compose logs --tail=100 chimera
-curl http://127.0.0.1:6967/health/live
-curl http://127.0.0.1:6967/health/ready
 ```
 
-`/health/live` checks the responding HTTP process. Before administrator setup, `/health/ready` returns HTTP 503 with `setup-required`. After setup, inspect its JSON status and volume details: HTTP 200 can still report `attention`. Neither endpoint proves console connectivity.
+Tests use synthetic fixtures and never contact a real console, package installer or deployment target.
 
-Back up persistent application state and the external master-key file together before upgrading. The public `chimera-data` volume stores configuration, the database, encrypted secrets, logs, caches and application backups. Retain the previous source revision or image for rollback. Removing a named volume with `docker compose down -v` erases its state.
+Some files are generated. Edit the source and rebuild:
 
-## What works without a console?
+| Generated | Source | Rebuild |
+|---|---|---|
+| `renderer/pork-web-shim.js` | `src/web-shim/pork-web-shim.js` | `npm run build:shim` |
+| `renderer/styles/{pages,features,components,chimera-system}.css` | `src/styles/` | `npm run build:css` |
+| Renderer modules marked *Generated from src/renderer/…* | `src/renderer/` | `npm run build:modal` |
 
-You can evaluate administrator setup, navigation, configuration and local state without a console. Console inventory, FTP transfers, media retrieval and console operations need separately configured compatible services. The public container excludes payload binaries and native conversion tools.
+A test fails when a generated file is out of date.
 
-Remote Play runs through a separately installed native client on the paired computer. Chimera coordinates that companion; it does not stream console video inside the browser.
+## Project layout
 
-## Usage
-
-1. Create an administrator and review settings.
-2. Add an authorized console host and the services you actually run.
-3. Add library or backup roots with the least necessary filesystem access.
-4. Connect manually, scan inventory and review the observed status.
-5. Preview a change and provide the requested confirmation before mutation.
-
-Chimera does not provide a jailbreak. Windows-only helpers, console payloads, firmware, package assets and native conversion toolchains are not distributed here. Their associated workflows require separately obtained compatible prerequisites and may be unavailable in this source-only container. Desktop packaging is not a supported public artifact yet.
-
-## Architecture and validation
-
-```mermaid
-flowchart LR
-  Browser --> Server[Authenticated HTTP and WebSocket server]
-  Electron --> Services[Shared application services]
-  Server --> Services
-  Services --> State[Local database and encrypted secrets]
-  Services --> Console[Explicitly configured console services]
+```text
+main.js, preload.js      Electron main process and the renderer bridge
+server.js                Headless server entry point
+renderer/                Desktop and browser interface
+src/server/              Authenticated HTTP/WebSocket server and command registry
+src/services/            Library, backup, transfer, console and recovery services
+src/database/            Explicit database migrations
+companion/               PS5 companion app and Android client
+remote-play-worker/      Restricted helper for the native Remote Play client
+rp-bridge/               Optional Remote Play bridge container
+docker/, compose.yaml    Hardened container runtime
+tools/, vendor/          Native helpers and pinned third-party adapters
+test/                    Synthetic unit and server tests
+docs/                    Operator and developer documentation
 ```
 
-`renderer/` contains the interface; `src/server/` owns the server boundary; `src/services/` contains domain workflows; `src/persistence/` and `src/security/` own storage and credentials. Synthetic tests are under `test/`.
+### Third-party payloads
 
-```bash
-node scripts/check-syntax.js
-node --test --test-concurrency=1 test/server/app-server.test.js
-```
+PS5 payloads and Windows tools from other projects (kstuff, shadowmount, zftpd, ELF loaders, ps5upload, UFS2Tool and others) are not in this repository, because their redistribution rights are not documented for every file. Chimera builds, runs and passes its tests without them; actions that need one report that it is missing. [docs/PAYLOADS.md](docs/PAYLOADS.md) explains how to fetch them with `npm run payloads:fetch`, and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists their origin.
 
-The export manifest records source revision and file hashes. It is source provenance, not evidence that a live console operation or deployment succeeded.
+## Security, contributing and license
 
-## License and attribution
+- Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md). Never post credentials, console identifiers or exploit-sensitive details in a public issue.
+- See [CONTRIBUTING.md](CONTRIBUTING.md) before opening an issue or pull request.
+- Original Chimera code is licensed under the [Apache License 2.0](LICENSE); see [NOTICE](NOTICE) and [LICENSE_DECISION.md](LICENSE_DECISION.md). Third-party components keep their own licenses.
 
-Original Chimera source is licensed under [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) and [third-party notices](THIRD_PARTY_NOTICES.md). Porkfolio by StonedModder is the historical starting point; the owner confirmed that its original code has been fully replaced. Dependencies retain their own licenses. No rights to Sony software, firmware, games, trademarks or third-party binaries are granted.
+Chimera started from [Porkfolio](https://github.com/StonedModder/Porkfolio) by StonedModder; its original code has since been fully replaced. See [UPSTREAM.md](UPSTREAM.md) for the history.
 
-## Security and changes
-
-Use the private reporting instructions in [SECURITY.md](SECURITY.md). The public edition receives updates from the canonical repository; publication does not copy private Git history or operational evidence.
+Release notes are in the [changelog](CHANGELOG.md).

@@ -7,28 +7,35 @@ const contract = require('../renderer/modules/navigation-routes');
 
 const root = path.join(__dirname, '..');
 const html = fs.readFileSync(path.join(root, 'renderer', 'index.html'), 'utf8');
-const navigationSource = fs.readFileSync(path.join(root, 'renderer', 'modules', 'navigation.js'), 'utf8');
+const navigationSource = fs.readFileSync(path.join(root, 'src', 'renderer', 'navigation.js'), 'utf8');
 const homeSource = `${navigationSource}\n${html}`;
-const i18nSource = fs.readFileSync(path.join(root, 'renderer', 'modules', 'i18n.js'), 'utf8');
+const i18nSource = fs.readFileSync(path.join(root, 'src', 'renderer', 'i18n.js'), 'utf8');
 const initSource = fs.readFileSync(path.join(root, 'renderer', 'modules', 'init.js'), 'utf8');
 const bootstrapSource = fs.readFileSync(path.join(root, 'renderer', 'bootstrap.js'), 'utf8');
 const navigationCss = fs.readFileSync(path.join(root, 'renderer', 'styles', 'navigation.css'), 'utf8');
 const mediaSource = fs.readFileSync(path.join(root, 'renderer', 'modules', 'media.js'), 'utf8');
-const transfersSource = fs.readFileSync(path.join(root, 'renderer', 'modules', 'transfers.js'), 'utf8');
-const systemViewSource = fs.readFileSync(path.join(root, 'renderer', 'modules', 'system-view.js'), 'utf8');
-const gamesSource = fs.readFileSync(path.join(root, 'renderer', 'modules', 'games.js'), 'utf8');
+const transfersSource = fs.readFileSync(path.join(root, 'src', 'renderer', 'transfers.js'), 'utf8');
+const gamesSource = fs.readFileSync(path.join(root, 'src', 'renderer', 'games.js'), 'utf8');
 const cssCoverSource = fs.readFileSync(path.join(root, 'renderer', 'styles', 'game-covers.css'), 'utf8');
+const chimeraSystemCss = fs.readFileSync(path.join(root, 'renderer', 'styles', 'chimera-system.css'), 'utf8');
 const premiumCss = fs.readFileSync(path.join(root, 'renderer', 'styles', 'premium.css'), 'utf8');
 const premiumIllustrationsSource = fs.readFileSync(path.join(root, 'renderer', 'modules', 'premium-illustrations.js'), 'utf8');
 const mobileCompanionCss = fs.readFileSync(path.join(root, 'renderer', 'styles', 'mobile-companion.css'), 'utf8');
-const trophiesSource = fs.readFileSync(path.join(root, 'src', 'renderer', 'trophies.js'), 'utf8');
-const modalSource = fs.readFileSync(path.join(root, 'renderer', 'modules', 'modal.js'), 'utf8');
+const trophiesSource = fs.readFileSync(path.join(root, 'src', 'renderer', 'trophies-page.js'), 'utf8');
+const trophyCss = fs.readFileSync(path.join(root, 'renderer', 'styles', 'trophies.css'), 'utf8');
+const modalSource = fs.readFileSync(path.join(root, 'src', 'renderer', 'modal.js'), 'utf8');
 const payloadSource = fs.readFileSync(path.join(root, 'renderer', 'modules', 'payload.js'), 'utf8');
 const ecosystemSource = fs.readFileSync(path.join(root, 'renderer', 'modules', 'ecosystem.js'), 'utf8');
-const stateSource = fs.readFileSync(path.join(root, 'renderer', 'modules', 'state.js'), 'utf8');
-const webShimSource = fs.readFileSync(path.join(root, 'renderer', 'pork-web-shim.js'), 'utf8');
+const stateSource = fs.readFileSync(path.join(root, 'src', 'renderer', 'state.js'), 'utf8');
+const webShimSource = fs.readFileSync(path.join(root, 'src', 'web-shim', 'pork-web-shim.js'), 'utf8');
 const english = JSON.parse(fs.readFileSync(path.join(root, 'build', 'lang', 'en.json'), 'utf8'));
 const dutch = JSON.parse(fs.readFileSync(path.join(root, 'build', 'lang', 'nl.json'), 'utf8'));
+
+const healthContext = { contract, routeById: new Map(contract.routes.map(route => [route.id, route])), escapeText: String };
+const healthButton = require('node:vm').runInNewContext(`${navigationSource.match(/  function actionRoute\([^\n]+\) \{[\s\S]*?\n  \}/)[0]}; (${navigationSource.match(/  function healthActionButton\([^\n]+\) \{[\s\S]*?\n  \}/)[0]})`, healthContext);
+assert.match(healthButton({ id: 'component-updates', action: { tab: 'updates' } }, 'Updates'), /data-route="library\/homebrew-updates"/);
+assert.match(healthButton({ id: 'game-metadata', action: { page: 'games' } }, 'Metadata'), /data-route="settings\/general" data-focus-target="btn-refresh-all-meta"/);
+assert.match(healthButton({ id: 'backup-coverage', action: { page: 'backups' } }, 'Backups'), /data-route="library\/games" data-games-filter="not_backed"/);
 
 for (const platform of ['all', 'ps4', 'ps5', 'unknown']) {
   assert(html.includes(`data-game-platform="${platform}"`), `gamebibliotheek mist platformfilter ${platform}`);
@@ -39,14 +46,18 @@ assert(gamesSource.includes("return 'unknown'"), 'onbekende toekomstige title-ID
 assert(!modalSource.includes('remoteGamePaths.length'), 'Plan install mag niet afhangen van de routegebonden Settings-globaal');
 assert(modalSource.includes('Array.isArray(s.remoteGamePaths)'), 'Plan install moet Remote Game Paths rechtstreeks uit instellingen lezen');
 assert(gamesSource.includes("const coverUrl = g.prospero_cover_url || ''"), 'gamecards moeten de afzonderlijk verrijkte portretcover gebruiken');
-assert(gamesSource.includes('versionedArtworkUrl(coverUrl, g.cover_fetched_at)'), 'gamecovers moeten na verrijking browsercache omzeilen');
+assert.match(gamesSource, /versionedArtworkUrl\(coverUrl, g\.cover_fetched_at, state\.gameView === 'grid' \? 360 : 120\)/, 'gamecovers moeten na verrijking browsercache omzeilen en het juiste weergaveformaat aanvragen');
 assert(gamesSource.includes("game-row-icon${renderedCoverUrl ? ' is-portrait' : ''}"), 'lijstweergave moet de portretcover gebruiken wanneer die beschikbaar is');
 assert(gamesSource.includes("'--game-cover-ratio'"), 'iedere echte cover moet zijn natuurlijke gevalideerde verhouding bepalen');
 assert(gamesSource.includes('game-card-cover-case has-native-cover'), 'echte portretcovers moeten beeldvullend in de verticale case staan');
-assert(gamesSource.includes('game-card-cover-backdrop'), 'de vierkante Store-icon mag alleen als tijdelijke fallback beschikbaar blijven');
-assert(gamesSource.includes('data-fallback-src'), 'een mislukte portretcover moet eerst naar de beschikbare Store-icon terugvallen');
+assert(gamesSource.includes('game-card-artwork-fallback'), 'een Store-icon blijft afzonderlijke artwork wanneer geen echte boxcover bestaat');
+assert(!gamesSource.includes('game-card-cover-platform'), 'een Store-icon mag geen nagemaakte PS4/PS5-boxcover krijgen');
+assert(gamesSource.includes('${iconFallback}'), 'een mislukte boxcover probeert het eigen spelicoon');
+assert.match(chimeraSystemCss, /is-fallback-artwork[^{}]*\{object-fit:contain/, 'een fallbackicoon wordt niet tot portretcover uitgerekt');
 assert(stateSource.includes('fallbackAttempted'), 'de globale image-handler moet coverfallbacks maximaal eenmaal proberen');
 assert(gamesSource.includes('game-card-cover-fallback'), 'games zonder bruikbare artwork moeten een titelplaceholder tonen');
+assert.match(gamesSource, /class="game-card-cover-fallback" hidden>/, 'de placeholder van een mislukte afbeelding moet na het tonen toegankelijk zijn');
+assert(chimeraSystemCss.includes('.game-card-cover-fallback:not([hidden])'), 'een placeholder moet ook na een afbeeldingsfout als poster worden opgemaakt');
 // De cascade hing aan de volgorde in index.html zonder dat iets die bewaakte.
 // Nu een afdwingbaar contract: elke laag komt na de laag die zij corrigeert,
 // en de correctielaag sluit de rij.
@@ -74,7 +85,7 @@ for (const sheet of styleFiles) {
 assert(premiumCss.includes('.game-card-cover-fallback'), 'de premium laag moet de coverplaceholder vormgeven');
 assert(
   premiumCss.includes('body.chimera-shell-v2 #page-trophies>.trophy-page-header{display:none}')
-    && premiumCss.includes('body.chimera-shell-v2[data-chimera-route="protection/trophies"] #chimera-route-refresh{display:inline-flex}')
+    && premiumCss.includes('body.chimera-shell-v2[data-chimera-route^="trophies/"] #chimera-route-refresh{display:inline-flex}')
     && premiumCss.includes('#chimera-route-refresh::before{content:"↻"')
     && trophiesSource.includes("getElementById('chimera-route-refresh')"),
   'Trophies moet de shellheader en refreshactie hergebruiken zonder een tweede losse Refresh-knop',
@@ -130,13 +141,11 @@ assert(navigationSource.includes('chimera-companion-actions'), 'Action Center mo
 assert(mobileCompanionCss.includes('grid-template-columns:repeat(5,minmax(0,1fr))'), 'de companion-dock moet vijf voorspelbare duimzones bieden');
 assert(mobileCompanionCss.includes('env(safe-area-inset-bottom)'), 'de companion-shell moet rekening houden met mobiele safe areas');
 assert(
-  /body\.mobile-nav-open #mobile-nav-toggle\s*\{[^}]*position:fixed[^}]*z-index:2400[^}]*pointer-events:auto/s.test(mobileCompanionCss)
-    && /body\.mobile-nav-open #chimera-shell-toolbar\s*\{[^}]*z-index:2350[^}]*pointer-events:none/s.test(mobileCompanionCss),
-  'de mobiele navigatieknop moet boven de geopende sidebar als bereikbare sluitactie blijven staan',
+  html.includes('id="mobile-nav-close"') && stateSource.includes('openAccessibleDialog(sidebar, close)'),
+  'het geopende mobiele menu heeft een zichtbare sluitactie binnen de dialoog',
 );
 assert(
-  stateSource.includes("companionDock.toggleAttribute('inert', isOpen)")
-    && stateSource.includes("companionDock.setAttribute('aria-hidden', 'true')"),
+  stateSource.includes('sibling.inert = true') && stateSource.includes('_dialogInert.add(sibling)'),
   'de visueel verborgen mobiele dock moet ook uit toetsenbord- en accessibilitynavigatie verdwijnen',
 );
 assert(mobileCompanionCss.includes('.game-library-command-deck'), 'Games moet op mobiel opnieuw gecomponeerd worden');
@@ -154,13 +163,47 @@ assert(
   'de gedockte importactie moet zijn inline zweefpositie veilig overschrijven',
 );
 
-assert.strictEqual(contract.version, 1, 'routecontractversie moet expliciet zijn');
-assert.deepStrictEqual(contract.groups.map(group => group.id), ['home', 'library', 'console', 'payloads', 'protection', 'tools', 'settings'], 'de shell moet exact zeven domeinen hebben');
+assert.strictEqual(contract.version, 2, 'routecontractversie moet expliciet zijn');
+assert.deepStrictEqual(contract.groups.map(group => group.id), ['home', 'library', 'trophies', 'console', 'payloads', 'protection', 'settings', 'tools'], 'de shell moet exact acht domeinen hebben, met Geavanceerd als laatste');
+assert.deepStrictEqual(contract.groups.map(group => group.label), ['Home', 'Games', 'Trophies', 'PS5', 'Homebrew', 'Backups', 'Settings', 'Advanced'], 'domeinnamen blijven kort en niet-technisch');
+const advancedGroup = contract.groups.find(group => group.id === 'tools');
+// CH-1903: one menu item per task; related screens are tabs (`view`) on that item's page.
+const menuRoutes = contract.routes.filter(route => !route.view);
+assert.strictEqual(menuRoutes.length, 31, 'het menu heeft 31 items inclusief PS5 Schijven en opslag');
+assert.strictEqual(menuRoutes.filter(route => !route.expert).length, 24, '24 gewone menu-items');
+for (const group of contract.groups.filter(group => group !== advancedGroup))
+  assert(group.routes.filter(route => !route.view).every(route => !route.expert), `${group.id} toont geen experttools in het menu; die staan onder Geavanceerd`);
+assert.strictEqual(advancedGroup.routes.filter(route => !route.view).length, 7, 'Geavanceerd heeft 7 items');
+assert(advancedGroup.routes.filter(route => !route.view).every(route => route.expert), 'Geavanceerd is alleen voor experts');
+for (const view of contract.routes.filter(route => route.view && route.view !== 'none')) {
+  const parent = contract.routes.find(route => route.id === view.view);
+  assert(parent && !parent.view && parent.group === view.group, `${view.id} is een tab van een menu-item in hetzelfde domein`);
+}
+assert.strictEqual(contract.routes.find(route => route.id === 'tools/transfers').view, 'none', 'Transfers heeft geen menu-item; het Action Center opent het');
+const previousRoutes = ['payloads/updates', 'console/profile', 'console/etahen', 'protection/save-service', 'library/packages', 'protection/images', 'library/mounts', 'console/files', 'protection/audit', 'settings/monitoring', 'payloads/catalog'];
+for (const old of previousRoutes) assert(contract.routes.some(route => route.id === contract.legacyAliases[old]), `oude route ${old} blijft werken via een alias`);
+assert(navigationSource.includes('!route.view && routeAvailable(route)'), 'de zijbalk toont alleen menu-items');
+assert(navigationSource.includes("getElementById('chimera-route-views')"), 'de routekop toont de tabs van het menu-item');
+assert(/route.expert && !expertMode[^]*!item.expert/.test(navigationSource), 'een expertlink zonder toegang opent nooit een andere expertpagina');
+const jargon = /\b(endpoint|evidence|control plane|worker|vault|audit|sha-256|telemetry)\b/i;
+for (const route of contract.routes.filter(route => !route.expert))
+  assert(!jargon.test(`${route.label} ${route.description}`), `${route.id} gebruikt technische taal in het menu`);
+const trophyGroup = contract.groups.find(group => group.id === 'trophies');
+assert.deepStrictEqual(trophyGroup.routes.map(route => route.id), ['trophies/library', 'trophies/history'], 'Trophies toont alleen de bibliotheek en import');
+assert(trophyGroup.routes.every(route => route.page === 'trophies' && route.section), 'trophyroutes delen één pagina en kiezen een sectie');
+assert.strictEqual(contract.legacyAliases['trophies/unlock'], 'trophies/library', 'bestaande ontgrendel- en herstellinks openen de trophylijst');
+assert.strictEqual(contract.legacyAliases['trophies/progression'], 'trophies/library', 'bestaande planlinks openen de trophylijst');
+assert(!contract.routes.some(route => route.id === 'protection/trophies'), 'trophies horen niet meer onder Protection');
+assert.strictEqual(contract.legacyAliases['protection/trophies'], 'trophies/library', 'oude trophylinks blijven werken');
+assert.strictEqual(contract.legacyAliases.trophies, 'trophies/library');
+assert(navigationSource.includes('function applyTrophyFocus(') && navigationSource.includes("dataset.trophyFocus"), 'trophyroutes zetten de paginafocus');
+for (const section of ['library', 'unlock', 'progression', 'history'])
+  assert(trophyCss.includes(`[data-trophy-focus=${section}]`), `trophies.css mist de focusregels voor ${section}`);
 
 const ids = contract.routes.map(route => route.id);
 assert.strictEqual(new Set(ids).size, ids.length, 'canonieke route-ID’s moeten uniek zijn');
 assert(contract.routes.length >= 40, 'alle bestaande functionele oppervlakken moeten bereikbaar blijven');
-assert.strictEqual(contract.groups.find(group => group.id === 'library').label, 'Library', 'Engels moet de bron- en standaardtaal van het routecontract zijn');
+assert.strictEqual(contract.groups.find(group => group.id === 'library').label, 'Games', 'Engels moet de bron- en standaardtaal van het routecontract zijn');
 assert.strictEqual(contract.routes.find(route => route.id === 'home').label, 'Overview', 'Home moet zonder taalbestand Engels tonen');
 
 const rendererSources = [];
@@ -205,7 +248,7 @@ for (const route of contract.routes) {
   if (route.page === 'operations') assert(route.panel, `${route.id} mist een operationspaneel`);
 }
 
-const ecosystemTabs = new Set(['overview', 'components', 'updates', 'game-updates', 'etahen', 'live', 'remote-play', 'files', 'homebrew', 'sources', 'plugins', 'cheats', 'saves', 'itemzflow', 'research', 'timeline']);
+const ecosystemTabs = new Set(['overview', 'drives', 'components', 'updates', 'game-updates', 'etahen', 'live', 'remote-play', 'files', 'homebrew', 'roms', 'sources', 'plugins', 'cheats', 'saves', 'itemzflow', 'timeline']);
 const coveredEcosystemTabs = new Set(contract.routes.filter(route => route.page === 'ecosystem').map(route => route.tab));
 assert.deepStrictEqual([...coveredEcosystemTabs].sort(), [...ecosystemTabs].sort(), 'elk voormalig Hub-paneel moet één canonieke route hebben');
 
@@ -229,14 +272,13 @@ assert(
 );
 assert(bootstrapSource.includes('ensureForPage'), 'featuremodules moeten per route geladen worden');
 assert(
-  bootstrapSource.includes("settings: ['modules/payload.js', 'modules/settings.js']"),
+  bootstrapSource.includes("settings: ['modules/console-prerequisite.js', 'modules/payload.js', 'modules/settings.js']"),
   'Settings moet de gedeelde payloadbronrenderer vóór settings.js laden',
 );
 assert(bootstrapSource.includes("transfers: ['modules/transfers.js']"), 'Transfers moet zijn eigen volledige featuremodule laden');
 assert(transfersSource.includes('async function loadTransfers()'), 'de Transfers-featuremodule moet zijn eigen loader exporteren');
 assert(transfersSource.includes("'btn-transfer-pause'"), 'de Transfers-featuremodule moet zijn eigen bediening binden');
 assert(!mediaSource.includes("'btn-transfer-pause'"), 'Media mag geen bediening van de Transfers-pagina bezitten');
-assert(!systemViewSource.includes('function loadTransfers'), 'System View mag de Transfers-loader niet bezitten');
 assert(navigationSource.includes('window.chimeraNavigate'), 'router moet een expliciete canonieke navigatie-API publiceren');
 assert(navigationSource.includes('window.history.pushState'), 'router moet browsergeschiedenis ondersteunen');
 assert(navigationSource.includes("event.key.toLowerCase() === 'k'"), 'command palette moet Ctrl/Cmd+K ondersteunen');
@@ -248,11 +290,16 @@ assert(navigationSource.includes('await window.chimeraI18nReady'), 'de eerste ro
 assert(i18nSource.includes("document.documentElement.lang = this.current || 'en'"), 'i18n moet de documenttaal toegankelijk synchroniseren');
 assert(i18nSource.includes('window.chimeraI18nReady = new Promise'), 'i18n moet een eenmalige startupbarrière publiceren');
 assert(i18nSource.includes("new CustomEvent('chimera:language-changed'"), 'i18n moet dynamische modules na een taalwissel verwittigen');
-assert(initSource.includes("window.i18n.load(s.language || 'en')"), 'de opgeslagen taal moet tijdens startup worden geladen met Engels als fallback');
-for (const route of ['console/status', 'library/games', 'protection/backups', 'payloads/updates']) {
+assert(initSource.includes("let language = s.language || 'en'") && initSource.includes('window.i18n.load(language)'), 'de opgeslagen taal moet tijdens startup worden geladen met Engels als fallback');
+for (const route of ['console/status', 'library/games', 'payloads/homebrew']) {
   assert(homeSource.includes(`data-route="${route}"`), `Home mist de prioritaire route ${route}`);
 }
-assert(homeSource.includes('Chimera Server is the control plane'), 'Home moet de server expliciet als centraal besturingsvlak uitleggen');
+assert(homeSource.includes('Chimera runs on your server and talks to your PS5'), 'Home legt in gewone taal uit hoe server en PS5 samenhangen');
+const homeTemplate = html.slice(html.indexOf('<template id="chimera-home-command-center-template">'), html.indexOf('</template>', html.indexOf('chimera-home-command-center-template')));
+const homeJargon = /\b(control plane|topology|endpoint|evidence|bounded|ledger|enriched|metadata|explicit(ly)?|policy|execution)\b/i;
+assert(!homeJargon.test(homeTemplate.replace(/<[^>]+>/g, ' ')), 'de startpagina toont geen technische taal');
+for (const [key, value] of Object.entries(english.strings).filter(([key]) => key.startsWith('home.')))
+  assert(!homeJargon.test(value), `${key} gebruikt technische taal op de startpagina`);
 assert(homeSource.includes('node-server" type="button" data-route="tools/diagnostics"'), 'de centrale servernode moet naar diagnostiek leiden');
 assert(!homeSource.includes('node-host'), 'dezelfde PS5 mag niet als afzonderlijk doel en console worden getekend');
 assert(!homeSource.includes('home-host-indicator'), 'Home mag geen tweede PS5-statusindicator onderhouden');
@@ -267,7 +314,9 @@ assert(ecosystemSource.includes("loadEcosystemOverview().catch(error =>"), 'dire
 assert(/\[data-route-hidden=(?:"true"|true)\]/.test(navigationCss), 'focusprofielen moeten omkeerbaar via een data-attribuut werken');
 assert(/flex-direction:\s*row/.test(navigationCss), 'interactieve zoek- en schakelrijen mogen niet de globale verticale labelrichting erven');
 assert(navigationCss.includes('[data-settings-filter-hidden]'), 'instellingenfilter moet resultaten omkeerbaar verbergen');
-assert(/const badge = \$\('nav-media-badge'\);\s*\/\/[\s\S]{0,300}if \(badge\)/.test(mediaSource), 'Media warmup moet veilig blijven nadat de v2-navigatie de legacy badge vervangt');
+assert(!/nav-(media|cheats|ecosystem|operations)-badge/.test(`${mediaSource}\n${html}`), 'legacy sidebarbadges zijn samen met de oude zijbalk verwijderd');
+assert(/<ul class="nav-list"><\/ul>/.test(html), 'de zijbalk wordt alleen door navigation.js gevuld; geen statische legacylijst');
+assert(!/btn-pin|dash-pinned-section/.test(html), 'de oude pin-naar-dashboard-functie is verwijderd');
 assert(
   /document\.getElementById\((?:'|")sidebar(?:'|")\)\s*\|\|\s*document\.body/.test(webShimSource),
   'serverlogout moet in de responsieve Chimera-shell landen',
@@ -299,14 +348,10 @@ assert(xavatarSource.includes('event.key === \'Escape\''), 'XAvatar-preview moet
 const splashHtml = fs.readFileSync(path.join(root, 'renderer', 'splash.html'), 'utf8');
 const donationHtml = fs.readFileSync(path.join(root, 'renderer', 'donation.html'), 'utf8');
 const offlineHtml = fs.readFileSync(path.join(root, 'renderer', 'offline.html'), 'utf8');
-const standaloneSystemView = fs.readFileSync(path.join(root, 'renderer', 'system-view.html'), 'utf8');
 assert(donationHtml.includes('<title>Support Chimera</title>'), 'donatievenster mist een documenttitel');
 assert(splashHtml.includes('<title>Starting Chimera</title>') && splashHtml.includes('role="progressbar"'), 'splashvenster mist titel of voortgangssemantiek');
 assert(offlineHtml.includes('<html lang="en">') && offlineHtml.includes('The secure offline shell'), 'offlinevenster moet de Engelse standaardtaal volgen');
-for (const controlId of ['video-select', 'audio-select', 'res-select']) {
-  assert(standaloneSystemView.includes(`for="${controlId}"`), `System View mist een label voor ${controlId}`);
-}
-assert(standaloneSystemView.includes('aria-label="GIF frame rate"'), 'System View mist een label voor GIF-framerate');
-assert(standaloneSystemView.includes("btnFs.setAttribute('aria-label'"), 'System View moet fullscreenstatus toegankelijk bijwerken');
+// CH-1931: Capture video is gone; old links land on PS5 status.
+assert(!fs.existsSync(path.join(root, 'renderer', 'system-view.html')) && !fs.existsSync(path.join(root, 'renderer', 'modules', 'system-view.js')), 'Capture video is removed');
 
 console.log(`navigation contract ok: ${contract.groups.length} domeinen, ${contract.routes.length} routes, ${ecosystemTabs.size} geïntegreerde Hub-panelen`);

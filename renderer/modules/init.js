@@ -49,12 +49,11 @@ $('btn-max').addEventListener('click', () => window.pork.maximize());
 $('btn-cls').addEventListener('click', () => window.pork.close());
 $('sidebar-donate').addEventListener('click', event => {
   event.preventDefault();
-  if (typeof window.chimeraOpenAbout === 'function') window.chimeraOpenAbout();
-  else window.pork.openDonate();
+  window.chimeraOpenAbout?.();
 });
 $('titlebar-x-link').addEventListener('click', e => {
   e.preventDefault();
-  showToast('Chimera · private PS4/PS5 operations hub', 'info');
+  window.chimeraOpenAbout?.();
 });
 
 // Conversion jobs

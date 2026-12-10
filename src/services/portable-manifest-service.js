@@ -46,9 +46,13 @@ function previewNormalizedLayout(classification, options = {}) {
   const titleName = cleanSegment(options.titleName || classification?.title?.name?.value || titleId || 'Review Required');
   const rootFolder = platform === 'ps4' ? 'PS4-Games' : platform === 'ps5' ? 'PS5-Games' : 'Unclassified';
   const destination = `${rootFolder}/${titleName} [${TITLE_ID.test(titleId) ? titleId : 'REVIEW'}]`;
+  const folderRoots = (classification?.components || []).filter(item => item.type.value === 'dump_folder' && item.type.source === 'param-json')
+    .map(item => item.relativePath.slice(0, -'sce_sys/param.json'.length));
   const occupied = new Set();
   const components = [...(classification?.components || [])].sort((left, right) => left.relativePath.localeCompare(right.relativePath) || left.id.localeCompare(right.id)).map(component => {
-    let normalizedRelativePath = safeRelative(componentTarget(component));
+    const root = folderRoots.find(prefix => component.relativePath.startsWith(prefix));
+    let normalizedRelativePath = safeRelative(root === undefined ? componentTarget(component) : 'base/' + component.relativePath.slice(root.length));
+    if (root !== undefined && occupied.has(normalizedRelativePath.toLowerCase())) throw manifestError(L('Game files have conflicting names.', 'Gamebestanden hebben conflicterende namen.'), 'MANIFEST_COLLISION');
     const key = normalizedRelativePath.toLocaleLowerCase('en-US');
     if (occupied.has(key)) normalizedRelativePath = suffixCollision(normalizedRelativePath, `${component.relativePath}:${component.sha256}`);
     let collisionKey = normalizedRelativePath.toLocaleLowerCase('en-US');

@@ -1,6 +1,12 @@
-﻿// ── PS5 Autoloader ─────────────────────────────────────────────────────────────
-let _alSequence = []; // { type: 'payload'|'delay', filename?: string, ms?: number }
+﻿let _alSequence = []; // { type: 'payload'|'delay', filename?: string, ms?: number }
 let _alHeader   = ''; // comment block preserved from original file
+let _alLoaded; // the list a save is based on; the PS5 refuses the save if it changed meanwhile
+let _alBaseline; // the loaded list as Chimera would write it: Save stays off until the list really differs
+const bootInspect=$('ps5-boot-inspect');
+if(bootInspect&&window.pork.ps5ProfileBootInspect)bootInspect.addEventListener('click',async()=>{
+ const output=$('ps5-boot-inspection');bootInspect.disabled=true;output.hidden=false;output.textContent=window.t('ps5Install.checking');
+ try{output.textContent=JSON.stringify(await window.pork.ps5ProfileBootInspect({configurationOnly:true}),null,2);}catch(error){output.textContent=plainTransportError(error.message);}finally{bootInspect.disabled=false;}
+});
 
 const _AL_DEFAULT_HEADER =
 `#
@@ -53,7 +59,7 @@ function _alSecsFmt(ms) {
 }
 
 function _alBuildRow(entry, i) {
-  const del = `<button class="al-del" data-al="remove" data-idx="${i}" title="Remove">&#10005;</button>`;
+  const del = `<button class="al-del" type="button" data-al="remove" data-idx="${i}" title="${t('al.remove')}" aria-label="${t('al.remove')}">&#10005;</button>`;
   if (entry.type === 'delay') {
     const capped = Math.min(entry.ms, 10000);
     const presets = [250, 500, 1000, 2000, 3000, 5000].map(p => {
@@ -62,11 +68,11 @@ function _alBuildRow(entry, i) {
       return `<button class="al-preset${active}" data-al="preset" data-idx="${i}" data-ms="${p}">${lbl}</button>`;
     }).join('');
     return `<div class="al-row al-delay" draggable="true" data-idx="${i}">
-      <span class="al-grip" title="Drag to reorder">&#8942;&#8942;</span>
+      <span class="al-grip" title="${t('al.drag')}">&#8942;&#8942;</span>
       <span class="al-delay-clock">&#9201;</span>
       <div class="al-delay-body">
         <div class="al-delay-top">
-          <span class="al-delay-lbl">Wait</span>
+          <span class="al-delay-lbl">${t('al.wait')}</span>
           <input class="al-delay-num" type="number" min="0" max="60000" step="50"
                  value="${entry.ms}" data-al="delay-num" data-idx="${i}">
           <span class="al-delay-ms">ms</span>
@@ -82,22 +88,33 @@ function _alBuildRow(entry, i) {
   const ext = (entry.filename.split('.').pop() || '').toLowerCase();
   const extClass = { elf: 'al-ext-elf', bin: 'al-ext-bin', js: 'al-ext-js' }[ext] || '';
   return `<div class="al-row al-payload" draggable="true" data-idx="${i}">
-    <span class="al-grip" title="Drag to reorder">&#8942;&#8942;</span>
+    <span class="al-grip" title="${t('al.drag')}">&#8942;&#8942;</span>
     <span class="al-ext ${extClass}">${escHtml(ext || '?')}</span>
     <span class="al-name" title="${escHtml(entry.filename)}">${escHtml(entry.filename)}</span>
-    <button class="al-ins-delay" data-al="ins-delay" data-idx="${i}" title="Insert delay after this payload">&#43;&#9201;</button>
+    <button class="al-ins-delay" data-al="ins-delay" data-idx="${i}" title="${t('al.insertDelay')}">&#43;&#9201;</button>
     ${del}
   </div>`;
 }
 
+// A Save without a change would only rewrite the PS5's working start list.
+function _alSyncSave() {
+  const save = $('btn-autoloader-save');
+  if (save) save.disabled = _alBaseline === undefined || _alSerialize(_alHeader, _alSequence) === _alBaseline;
+}
+
 function _alRenderSequence() {
+  _alDrawSequence();
+  _alSyncSave();
+}
+
+function _alDrawSequence() {
   const seq = $('autoloader-sequence');
   if (!seq) return;
   if (!_alSequence.length) {
     seq.innerHTML = `<div class="al-empty">
       <div class="al-empty-icon">&#128196;</div>
-      <div>No entries yet.</div>
-      <div class="al-empty-hint">Click a file on the left to add it to the sequence.</div>
+      <div>${t('al.empty')}</div>
+      <div class="al-empty-hint">${t('al.emptyHint')}</div>
     </div>`;
     return;
   }
@@ -127,7 +144,6 @@ function _alRenderSequence() {
       _alSequence.splice(toIdx, 0, item);
       _alDragIdx = -1;
       _alRenderSequence();
-      $('btn-autoloader-save').disabled = false;
     });
   });
 }
@@ -137,16 +153,16 @@ function _alRenderFiles(files) {
   if (!list) return;
   const payloads = files.filter(f => !f.isDir && /\.(elf|bin|js)$/i.test(f.name));
   if (!payloads.length) {
-    list.innerHTML = '<p class="hint autoloader-empty-hint">No .elf / .bin / .js files found in /data/ps5_autoloader.</p>';
+    list.innerHTML = `<p class="hint autoloader-empty-hint">${t('al.noFiles')}</p>`;
     return;
   }
   list.innerHTML = payloads.map(f => {
     const ext = (f.name.split('.').pop() || '').toLowerCase();
     const extClass = { elf: 'al-ext-elf', bin: 'al-ext-bin', js: 'al-ext-js' }[ext] || '';
-    return `<div class="al-file-card" data-al-add="${escHtml(f.name)}" title="Click to add to sequence">
+    return `<div class="al-file-card" data-al-add="${escHtml(f.name)}" title="${t('al.clickAdd')}">
       <span class="al-ext ${extClass}">${escHtml(ext)}</span>
       <span class="al-file-name">${escHtml(f.name)}</span>
-      <button class="btn-al-save-local" data-filename="${escHtml(f.name)}" title="Save to local payloads folder">&#8675;</button>
+      <button class="btn-al-save-local" type="button" data-filename="${escHtml(f.name)}" title="${t('al.saveLocal')}" aria-label="${escHtml(`${t('al.saveLocal')}: ${f.name}`)}">&#8675;</button>
       <span class="al-file-add">&#43;</span>
     </div>`;
   }).join('');
@@ -156,22 +172,31 @@ async function loadAutoloader() {
   const btn    = $('btn-autoloader-refresh');
   const status = $('autoloader-status');
   btn.disabled = true;
-  status.textContent = 'Loading…';
+  const say = (key, fallback) => (window.t ? window.t(key, fallback) : fallback);
+  status.textContent = say('startup.autoloader.loading', 'Loading…');
+  // One file connection to the PS5: a running transfer goes first, so a read can wait minutes.
+  const slow = setTimeout(() => { status.textContent = say('startup.autoloader.busy', 'The PS5 is busy with another transfer. The list appears as soon as it is free.'); }, 10000);
   try {
     const files   = await window.pork.autoloaderList();
+    $('btn-autoloader-save').disabled = true;
     const content = await window.pork.autoloaderRead();
+    _alLoaded = content;
     const { header, entries } = _alParse(content);
     _alHeader   = header;
     _alSequence = entries;
+    _alBaseline = _alSerialize(header, entries);
+    // Persist buttons make one payload the only boot entry: not offered beside a working list of several.
+    const panel = $('pldmgr-persistence-panel');
+    if (panel) panel.hidden = !window.pork.payloadManagerAutoloadRepairPlan || entries.filter(entry => entry.type === 'payload').length > 1;
     _alRenderFiles(files);
     _alRenderSequence();
-    $('btn-autoloader-save').disabled = false;
     status.textContent = content
-      ? `Loaded \u2014 ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}`
-      : 'autoload.txt not found \u2014 sequence is empty';
+      ? say(entries.length === 1 ? 'startup.autoloader.loadedOne' : 'startup.autoloader.loaded', '{count} entries').replace('{count}', entries.length)
+      : say('startup.autoloader.none', 'This PS5 has no start list yet.');
   } catch (e) {
-    status.textContent = `Error: ${e.message}`;
+    status.textContent = plainTransportError(e.message);
   } finally {
+    clearTimeout(slow);
     btn.disabled = false;
   }
 }
@@ -180,23 +205,35 @@ async function saveAutoloader() {
   const btn    = $('btn-autoloader-save');
   const status = $('autoloader-status');
   btn.disabled = true;
-  status.textContent = 'Saving\u2026';
+  status.textContent = t('al.saving');
   try {
     const content = _alSerialize(_alHeader, _alSequence);
-    await window.pork.autoloaderSave(content);
-    status.textContent = 'Saved to PS5 \u2713';
+    await window.pork.autoloaderSave(content, _alLoaded);
+    _alLoaded = content;
+    _alBaseline = content;
+    status.textContent = t('al.saved');
   } catch (e) {
-    status.textContent = `Error: ${e.message}`;
+    status.textContent = t('common.errorPrefix') + plainTransportError(e.message);
     btn.disabled = false;
   }
 }
 
 $('btn-autoloader-refresh').addEventListener('click', loadAutoloader);
+// 2026-11-11 owner: the Startup page showed "Choose Refresh to see them" every time. It now reads the
+// PS5's start list by itself the first time the list comes into view (read-only); Refresh still works.
+if (typeof IntersectionObserver === 'function') {
+  let autoloaderSeen = false;
+  const observer = new IntersectionObserver(entries => {
+    if (autoloaderSeen || !entries.some(entry => entry.isIntersecting)) return;
+    autoloaderSeen = true; observer.disconnect();
+    if (_alLoaded === undefined) void loadAutoloader();
+  });
+  observer.observe($('autoloader-sequence'));
+}
 $('btn-autoloader-save').addEventListener('click', saveAutoloader);
 
 const _persistButton = $('btn-pldmgr-persist-repair');
 if (_persistButton && window.pork.payloadManagerAutoloadRepairPlan) {
-  $('pldmgr-persistence-panel').hidden = false;
   _persistButton.addEventListener('click', async () => {
     const status = $('pldmgr-persistence-status');
     _persistButton.disabled = true;
@@ -215,7 +252,7 @@ if (_persistButton && window.pork.payloadManagerAutoloadRepairPlan) {
       status.textContent = window.tf('payload.persistence.success', 'Persistent v0.5.1 verified. Snapshot: {snapshot}. Reboot check required.', { snapshot: result.snapshotId });
       await loadAutoloader();
     } catch (error) {
-      status.textContent = window.tf('payload.persistence.error', 'Persistence repair failed: {message}', { message: error.message });
+      status.textContent = window.tf('payload.persistence.error', 'Persistence repair failed: {message}', { message: plainTransportError(error.message) });
     } finally {
       _persistButton.disabled = false;
     }
@@ -238,7 +275,7 @@ if (_rollbackButton && window.pork.payloadManagerAutoloadRollbackPlan) {
       status.textContent = window.tf('payload.persistence.rollbackSuccess', 'Original boot state restored. Safety snapshot: {snapshot}. Reboot required.', { snapshot: result.safetySnapshotId });
       await loadAutoloader();
     } catch (error) {
-      status.textContent = window.tf('payload.persistence.error', 'Persistence repair failed: {message}', { message: error.message });
+      status.textContent = window.tf('payload.persistence.error', 'Persistence repair failed: {message}', { message: plainTransportError(error.message) });
     } finally { _rollbackButton.disabled = false; }
   });
 }
@@ -260,7 +297,7 @@ function _etaHenPersistenceAction({ buttonId, plan, apply, preflight, confirm, s
       const result = await window.pork[apply]({ planDigest: packet.planDigest, confirmation });
       status.textContent = window.tf(success, 'etaHEN 2.6B boot state updated. Snapshot: {snapshot}. Reboot required.', { snapshot: result[snapshot] });
       await loadAutoloader();
-    } catch (error) { status.textContent = window.tf('payload.etahenPersistence.error', 'etaHEN persistence failed: {message}', { message: error.message }); }
+    } catch (error) { status.textContent = window.tf('payload.etahenPersistence.error', 'etaHEN persistence failed: {message}', { message: plainTransportError(error.message) }); }
     finally { button.disabled = false; }
   });
 }
@@ -279,7 +316,7 @@ function _fixedPayloadStart({ buttonId, api, exact, confirmKey, startingKey, sta
     try {
       const result = await window.pork[api]({ confirmation });
       status.textContent = window.tf(startedKey, '', { bytes: result.bytes });
-    } catch (error) { status.textContent = window.tf('payload.etahenPersistence.error', '', { message: error.message }); }
+    } catch (error) { status.textContent = window.tf('payload.etahenPersistence.error', '', { message: plainTransportError(error.message) }); }
     finally { button.disabled = false; }
   });
 }
@@ -289,7 +326,6 @@ _fixedPayloadStart({ buttonId: 'btn-pldmgr-verified-start', api: 'payloadManager
 $('btn-autoloader-add-delay').addEventListener('click', () => {
   _alSequence.push({ type: 'delay', ms: 1000 });
   _alRenderSequence();
-  $('btn-autoloader-save').disabled = false;
 });
 
 $('autoloader-sequence').addEventListener('click', e => {
@@ -300,16 +336,13 @@ $('autoloader-sequence').addEventListener('click', e => {
   if (action === 'remove') {
     _alSequence.splice(idx, 1);
     _alRenderSequence();
-    $('btn-autoloader-save').disabled = false;
   } else if (action === 'preset') {
     const ms = parseInt(btn.dataset.ms, 10);
     _alSequence[idx].ms = ms;
     _alRenderSequence();
-    $('btn-autoloader-save').disabled = false;
   } else if (action === 'ins-delay') {
     _alSequence.splice(idx + 1, 0, { type: 'delay', ms: 1000 });
     _alRenderSequence();
-    $('btn-autoloader-save').disabled = false;
   }
 });
 
@@ -331,35 +364,34 @@ $('autoloader-sequence').addEventListener('input', e => {
     row.querySelectorAll('.al-preset').forEach(p =>
       p.classList.toggle('al-preset-active', parseInt(p.dataset.ms, 10) === ms)
     );
-    $('btn-autoloader-save').disabled = false;
+    _alSyncSave();
   }
 });
 
-// ── Autoloader Snapshots ─────────────────────────────────────────────────────────────────────────────
 async function renderAutoloaderSnapshots() {
   const list = $('snapshot-list');
   if (!list) return;
-  list.innerHTML = '<p class="hint autoloader-empty-hint">Loading…</p>';
+  list.innerHTML = `<p class="hint autoloader-empty-hint">${t('common.loading')}</p>`;
   try {
     const snaps = await window.pork.snapshotList();
     if (!snaps.length) {
-      list.innerHTML = '<p class="hint autoloader-empty-hint">No snapshots yet. Take one above.</p>';
+      list.innerHTML = `<p class="hint autoloader-empty-hint">${t('al.noSnapshots')}</p>`;
       return;
     }
     list.innerHTML = snaps.map(s => {
       const d       = new Date(s.createdAt);
-      const dateStr = d.toLocaleDateString() + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const dateStr = chimeraDateTime(d);
       const fc      = (s.files || []).length;
       const alStr   = s.hasAutoload ? ' + autoload.txt' : '';
       return `<div class="snapshot-card">
         <div class="snapshot-card-info">
-          <span class="snapshot-card-label">${escHtml(s.label || 'Snapshot')}</span>
-          <span class="snapshot-card-meta">${dateStr} \u2014 ${fc} payload${fc !== 1 ? 's' : ''}${alStr}</span>
+          <span class="snapshot-card-label">${escHtml(s.label || t('al.snapshot'))}</span>
+          <span class="snapshot-card-meta">${dateStr} \u2014 ${tf('al.payloads', '', { count: fc })}${alStr}</span>
         </div>
         <div class="snapshot-card-actions">
-          <button class="btn btn-teal btn-sm btn-snap-restore" data-snap-id="${escHtml(s.id)}">&uarr; Restore</button>
-          <button class="btn btn-sm btn-snap-export" data-snap-id="${escHtml(s.id)}" title="Export snapshot to .porksnap file">&#8600; Export</button>
-          <button class="btn btn-sm btn-snap-delete" data-snap-id="${escHtml(s.id)}" title="Delete snapshot">&#10005;</button>
+          <button class="btn btn-teal btn-sm btn-snap-restore" data-snap-id="${escHtml(s.id)}">${t('al.restore')}</button>
+          <button class="btn btn-sm btn-snap-export" data-snap-id="${escHtml(s.id)}" title="${t('al.exportTitle')}">${t('al.export')}</button>
+          <button class="btn btn-sm btn-snap-delete" type="button" data-snap-id="${escHtml(s.id)}" title="${t('al.deleteTitle')}" aria-label="${t('al.deleteTitle')}">&#10005;</button>
         </div>
       </div>`;
     }).join('');
@@ -368,23 +400,23 @@ async function renderAutoloaderSnapshots() {
       btn.addEventListener('click', async () => {
         const id  = btn.dataset.snapId;
         const confirmation = await showExactConfirmation(
-          'Restore this snapshot to your PS5?\n\nAll payload files and autoload.txt will be uploaded back to /data/ps5_autoloader, overwriting whatever is currently there.',
+          t('al.restoreConfirm'),
           'RESTORE AUTOLOADER'
         );
         if (!confirmation) return;
         const orig = btn.textContent;
         btn.disabled = true;
-        btn.textContent = '⋯ Uploading…';
+        btn.textContent = t('al.uploading');
         try {
           const res = await window.pork.snapshotRestore(id, confirmation);
-          btn.textContent = '✓ Restored';
-          const errNote = res.errors?.length ? ` (${res.errors.length} file${res.errors.length !== 1 ? 's' : ''} failed)` : '';
-          showToast(`Snapshot restored ✓ — ${res.fileCount} file${res.fileCount !== 1 ? 's' : ''} uploaded to PS5${errNote}`, res.errors?.length ? 'info' : 'ok');
+          btn.textContent = t('al.restored');
+          const errNote = res.errors?.length ? tf('al.failedFiles', '', { count: res.errors.length }) : '';
+          showToast(tf('al.restoredToast', '', { count: res.fileCount }) + errNote, res.errors?.length ? 'info' : 'ok');
           setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 3000);
         } catch (er) {
           btn.textContent = orig;
           btn.disabled = false;
-          showToast('Restore failed: ' + er.message, 'error');
+          showToast(t('al.restoreFailed') + plainTransportError(er.message), 'error');
         }
       });
     });
@@ -398,13 +430,13 @@ async function renderAutoloaderSnapshots() {
         try {
           const res = await window.pork.snapshotExport(id);
           if (res?.canceled) { btn.textContent = orig; btn.disabled = false; return; }
-          btn.textContent = '✓ Exported';
-          showToast('Snapshot exported ✓', 'ok');
+          btn.textContent = t('al.exported');
+          showToast(t('al.exportedToast'), 'ok');
           setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 2500);
         } catch (er) {
           btn.textContent = orig;
           btn.disabled = false;
-          showToast('Export failed: ' + er.message, 'error');
+          showToast(t('al.exportFailed') + plainTransportError(er.message), 'error');
         }
       });
     });
@@ -412,19 +444,19 @@ async function renderAutoloaderSnapshots() {
     list.querySelectorAll('.btn-snap-delete').forEach(btn => {
       btn.addEventListener('click', async () => {
         const id = btn.dataset.snapId;
-        const confirmation = await showExactConfirmation('Delete this snapshot? This cannot be undone.', 'VERWIJDER');
+        const confirmation = await showExactConfirmation(t('al.deleteConfirm'), 'VERWIJDER');
         if (!confirmation) return;
         try {
           await window.pork.snapshotDelete(id, confirmation);
           await renderAutoloaderSnapshots();
         } catch (er) {
-          showToast('Delete failed: ' + er.message, 'error');
+          showToast(t('al.deleteFailed') + plainTransportError(er.message), 'error');
         }
       });
     });
 
   } catch (e) {
-    list.innerHTML = `<p class="hint autoloader-empty-hint" style="color:var(--red)">Error: ${escHtml(e.message)}</p>`;
+    list.innerHTML = `<p class="hint autoloader-empty-hint" style="color:var(--red)">${t('common.errorPrefix')}${escHtml(plainTransportError(e.message))}</p>`;
   }
 }
 
@@ -433,21 +465,21 @@ $('btn-snapshot-import').addEventListener('click', async () => {
   const status = $('snapshot-take-status');
   const orig   = btn.textContent;
   btn.disabled = true;
-  btn.textContent = '⋯ Importing…';
+  btn.textContent = t('al.importing');
   status.textContent = '';
   try {
     let res = await window.pork.snapshotImport();
     if (res?.canceled) { btn.textContent = orig; btn.disabled = false; return; }
     if (res?.needsLabel) {
-      const label = await showPrompt('Enter a label for this snapshot:', 'Imported ZIP');
+      const label = await showPrompt(t('al.labelPrompt'), 'Imported ZIP');
       if (label === null) { btn.textContent = orig; btn.disabled = false; return; } // user cancelled
-      res = await window.pork.snapshotImport({ label: label.trim() || 'Imported ZIP', filePath: res.filePath });
+      res = await window.pork.snapshotImport({ label: label.trim() || window.t('startup.snapshots.importedName', 'Imported ZIP'), filePath: res.filePath });
       if (res?.canceled) { btn.textContent = orig; btn.disabled = false; return; }
     }
-    status.textContent = `Imported ✓ — "${res.meta.label}"`;
+    status.textContent = tf('al.imported', '', { label: res.meta.label });
     await renderAutoloaderSnapshots();
   } catch (e) {
-    status.textContent = 'Import failed: ' + e.message;
+    status.textContent = t('al.importFailed') + plainTransportError(e.message);
   } finally {
     btn.textContent = orig;
     btn.disabled = false;
@@ -457,18 +489,18 @@ $('btn-snapshot-import').addEventListener('click', async () => {
 $('btn-snapshot-take').addEventListener('click', async () => {
   const btn    = $('btn-snapshot-take');
   const status = $('snapshot-take-status');
-  const label  = $('snapshot-label').value.trim() || 'Snapshot';
+  const label  = $('snapshot-label').value.trim() || window.t('startup.snapshots.default', 'Backup');
   btn.disabled = true;
-  status.textContent = 'Downloading from PS5\u2026';
+  status.textContent = t('al.downloading');
   try {
     const { meta } = await window.pork.snapshotTake(label);
     const fc    = meta.files.length;
     const alStr = meta.hasAutoload ? ' + autoload.txt' : '';
-    status.textContent = `Saved \u2713 \u2014 ${fc} payload${fc !== 1 ? 's' : ''}${alStr}`;
+    status.textContent = tf('al.snapSaved', '', { count: fc }) + alStr;
     $('snapshot-label').value = '';
     await renderAutoloaderSnapshots();
   } catch (e) {
-    status.textContent = 'Error: ' + e.message;
+    status.textContent = t('common.errorPrefix') + plainTransportError(e.message);
   } finally {
     btn.disabled = false;
   }

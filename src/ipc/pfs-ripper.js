@@ -1,4 +1,6 @@
 'use strict';
+const { copyOutputFile } = require('../core/output-file');
+const { L } = require('../core/localized-message');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PFS Ripper — native port of Deckerr97's "PFS Ripper" (Windows app, no public
@@ -107,7 +109,13 @@ module.exports = function register(ipcMain, { win, store, log, path, fs, dialog,
     });
     if (canceled || !filePaths[0]) return { canceled: true };
     const dest = path.join(filePaths[0], path.basename(srcPath));
-    await fs.promises.copyFile(srcPath, dest);
+    try { await copyOutputFile(srcPath, dest); }
+    catch (error) {
+      if (error.code === 'OUTPUT_ATOMIC_UNSUPPORTED')
+        throw new Error(L('Choose an output volume that supports safe publication with hard links.', 'Kies een uitvoervolume waarop veilig publiceren met harde links mogelijk is.'));
+      if (error.code !== 'EEXIST') throw error;
+      throw new Error(L('The chosen folder already contains an image with this name.', 'In de gekozen map staat al een image met deze naam.'));
+    }
     return { ok: true, dest };
   });
 

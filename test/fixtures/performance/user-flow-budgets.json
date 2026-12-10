@@ -1,0 +1,18 @@
+{
+  "server": {
+    "healthP95Ms": 250,
+    "commandP95Ms": 850,
+    "loopP95Ms": 75,
+    "progressMs": 180,
+    "progressEvents": 25
+  },
+  "browser": {
+    "coldMs": 3000,
+    "warmMs": 900,
+    "searchMs": 1100,
+    "openMs": 900,
+    "routeMs": 800,
+    "jobsMs": 900,
+    "requests": 60
+  }
+}

@@ -10,7 +10,7 @@ const path = require('path');
 const { SettingsStore } = require('../../src/persistence/settings-store');
 const { createEcosystemService, patchIni, iniDiff, SERVICE_DEFINITIONS, parseRepoArchive, parseItemzflowLog, parsePkgbuild } = require('../../src/services/ecosystem-service');
 
-function fixture() {
+function fixture(options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chimera-ecosystem-'));
   const paths = Object.fromEntries(['backups', 'cache', 'tmp'].map(name => [name, path.join(root, name)]));
   for (const directory of Object.values(paths)) fs.mkdirSync(directory, { recursive: true });
@@ -26,11 +26,15 @@ function fixture() {
     ['/data/etaHEN/config.ini', Buffer.from('# preserve\nFTP=1\nPS5Debug=0\nUnknownFutureKey=42\n')],
     ['/data/homebrew/Demo/eboot.elf', Buffer.from('ELF')],
     ['/data/homebrew/Demo/sce_sys/icon0.png', Buffer.from('PNG')],
+    ['/data/homebrew/PPSA99000/eboot.bin', Buffer.from('SELF')],
+    ['/data/homebrew/PPSA99000/sce_sys/param.json', Buffer.from(JSON.stringify({ titleId: 'PPSA99000', contentVersion: '01.000.120', localizedParameters: { defaultLanguage: 'en-US', 'en-US': { titleName: 'ProsperoStore' } } }))],
+    ['/data/homebrew/NoParams/eboot.bin', Buffer.from('SELF')],
     ['/data/etaHEN/plugins/example.elf', Buffer.from('binary TEST00001 version 1.23')],
     ['/mnt/usb0/etaHEN/plugins/example.elf', Buffer.from('usb TEST00001 version 1.24')],
   ]);
+  const downloads = [];
   const directories = new Set([
-    '/data', '/data/etaHEN', '/data/etaHEN/plugins', '/data/homebrew', '/data/homebrew/Demo', '/data/homebrew/Demo/sce_sys',
+    '/data', '/data/etaHEN', '/data/etaHEN/plugins', '/data/homebrew', '/data/homebrew/Demo', '/data/homebrew/Demo/sce_sys', '/data/homebrew/PPSA99000', '/data/homebrew/PPSA99000/sce_sys', '/data/homebrew/NoParams',
     '/mnt', '/mnt/usb0', '/mnt/usb0/etaHEN', '/mnt/usb0/etaHEN/plugins',
   ]);
   const children = directory => {
@@ -41,7 +45,7 @@ function fixture() {
     }
     for (const [candidate, content] of remote) {
       if (path.posix.dirname(candidate) !== directory) continue;
-      rows.set(path.posix.basename(candidate), { name: path.posix.basename(candidate), isDir: false, size: content.length });
+      rows.set(path.posix.basename(candidate), { name: path.posix.basename(candidate), isDir: false, isFile: true, size: content.length });
     }
     return [...rows.values()];
   };
@@ -49,12 +53,18 @@ function fixture() {
     isConnected: () => true,
     hasCredentials: () => true,
     listDir: async directory => {
-      if (!directories.has(directory)) throw new Error('missing directory');
+      // Like a console: a folder exists when it was created or holds a file.
+      if (!directories.has(directory) && ![...remote.keys()].some(file => path.posix.dirname(file) === directory)) throw new Error('missing directory');
       return children(directory);
     },
-    downloadFile: async (remotePath, localPath) => {
+    downloadFile: async (remotePath, localPath, onProgress, startAt = 0) => {
       if (!remote.has(remotePath)) throw new Error('missing file');
-      fs.writeFileSync(localPath, remote.get(remotePath));
+      downloads.push({ remotePath, startAt });
+      fs.writeFileSync(localPath, remote.get(remotePath).subarray(startAt));
+    },
+    downloadPartialFile: async (remotePath, localPath, maxBytes) => {
+      if (!remote.has(remotePath)) throw new Error('missing file');
+      fs.writeFileSync(localPath, remote.get(remotePath).subarray(0, maxBytes));
     },
     uploadFile: async (localPath, remotePath) => {
       remote.set(remotePath, fs.readFileSync(localPath));
@@ -72,9 +82,89 @@ function fixture() {
       availability: { confirmedInstallCount: 1 },
       consoleInstalls: [{ installState: 'observed', installedVersion: '1.00' }] }],
   };
-  const service = createEcosystemService({ db, ftp, settings, secrets, paths, logger: { info() {}, warn() {}, error() {} } });
-  return { root, paths, settings, secrets, remote, service };
+  const service = createEcosystemService({ db, ftp, settings, secrets, paths, logger: { info() {}, warn() {}, error() {} }, ...options });
+  return { root, paths, settings, secrets, remote, directories, downloads, ftp, service };
 }
+
+test('normal console log import exposes stored system errors without uploads or a live timeline', async () => {
+  const f=fixture();try {
+    const root='/system_data/priv/error/history';f.directories.add(root);
+    f.remote.set(root+'/000000E1.json',Buffer.from(JSON.stringify({errorCode:'CE-108262-9',titleId:'PPSA08576',accountId:'private-account'})));
+    const before=[...f.remote].map(([key,value])=>[key,value.toString('hex')]);
+    const imported=await f.service.importConsoleLogs();
+    assert.equal(imported.imported.find(item=>item.source==='ps5-error-history').ok,true);
+    const timeline=f.service.timelineStatus({search:'000000E1.json'});
+    assert.equal(timeline.state.connected,false);assert.equal(timeline.events.length,1);
+    assert.match(timeline.events[0].message,/CE-108262-9/);assert.doesNotMatch(timeline.events[0].message,/private-account/);
+    assert.deepEqual([...f.remote].map(([key,value])=>[key,value.toString('hex')]),before);
+  } finally {f.service.stop();fs.rmSync(f.root,{recursive:true,force:true});}
+});
+
+test('stored helper diagnostics use bounded read-only files and reject oversized or linked logs', async () => {
+  const f = fixture();
+  try {
+    f.directories.add('/'); f.directories.add('/data/ps5upload');
+    f.remote.set('/data/ps5upload/stderr.log', Buffer.from('[payload2] mgmt accept: Network is down\n'));
+    f.remote.set('/data/ps5upload/startup.log', Buffer.from('123 ENTER_MAIN\n'));
+    f.remote.set('/data/ps5upload_startup.log', Buffer.from('122 ENTER_MAIN\n'));
+    const list = f.ftp.listDir, partial = f.ftp.downloadPartialFile, full = f.ftp.downloadFile;
+    let hostile = false; const reads = [];
+    f.ftp.listDir = async directory => (await list(directory)).map(row => ({ ...row, isSymbolicLink: hostile && row.name === 'startup.log',
+      ...(hostile && row.name === 'stderr.log' ? { size: 8 * 1024 * 1024 + 1 } : {}) }));
+    f.ftp.downloadPartialFile = async (remote, local, limit) => { reads.push({ remote, limit }); return partial(remote, local, limit); };
+    f.ftp.downloadFile = async (remote, local) => { assert.ok(!remote.includes('ps5upload'), 'helper logs must never use an unbounded download'); return full(remote, local); };
+    const before = [...f.remote].map(([key, value]) => [key, value.toString('hex')]);
+    const result = await f.service.importConsoleLogs();
+    assert.equal(result.imported.filter(row => row.source.startsWith('ps5upload-') && row.ok).length, 3);
+    assert.match(f.service.timelineStatus({ search: 'Network is down' }).events[0].message, /mgmt accept/);
+    assert.equal(reads.length, 3);
+    assert.ok(reads.every(read => read.limit <= 8 * 1024 * 1024 + 1));
+    hostile = true; reads.length = 0;
+    const rejected = await f.service.importConsoleLogs();
+    assert.equal(rejected.imported.find(row => row.path === '/data/ps5upload/stderr.log').ok, false);
+    assert.equal(rejected.imported.find(row => row.path === '/data/ps5upload/startup.log').ok, false);
+    assert.ok(reads.every(read => read.remote === '/data/ps5upload_startup.log'));
+    assert.deepEqual([...f.remote].map(([key, value]) => [key, value.toString('hex')]), before);
+  } finally { f.service.stop(); fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('helper logs are discarded when the target changes at bounded-read completion', async () => {
+  let target = 'original', switchAfterCheck = false, downloaded = false;
+  const f = fixture({ getConsoleContext: () => {
+    const context = { id: target, revision: 1 };
+    if (switchAfterCheck) { switchAfterCheck = false; queueMicrotask(() => { target = 'replacement'; }); }
+    return context;
+  } });
+  try {
+    f.directories.add('/'); f.directories.add('/data/ps5upload');
+    f.remote.set('/data/ps5upload/stderr.log', Buffer.from('original-target-only\n'));
+    const list = f.ftp.listDir, partial = f.ftp.downloadPartialFile;
+    f.ftp.listDir = async directory => {
+      const rows = (await list(directory)).map(row => ({ ...row, isSymbolicLink: false }));
+      if (downloaded && directory === '/data/ps5upload') switchAfterCheck = true;
+      return rows;
+    };
+    f.ftp.downloadPartialFile = async (...args) => { await partial(...args); downloaded = true; };
+    const result = await f.service.importConsoleLogs();
+    assert.equal(target, 'replacement');
+    assert.equal(result.imported.find(row => row.source === 'ps5upload-stderr').ok, false);
+    assert.equal(f.service.timelineStatus({ search: 'original-target-only' }).events.length, 0);
+  } finally { f.service.stop(); fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('queued error-history import cannot adopt a different console or FTP endpoint', async () => {
+  for(const changed of ['profile','endpoint','publication','after-check']) {
+    let profile='a',port=1337;
+    const f=fixture({getConsoleContext:()=>({profileId:profile,epoch:1}),serializeConsole:action=>{if(changed==='after-check'){const pending=action();pending.then(()=>queueMicrotask(()=>{profile='b';}));return pending;}return(async()=>{if(changed==='publication'){const result=await action();profile='b';return result;}if(changed==='profile')profile='b';else port=2121;return action();})();}});
+    try {
+      f.ftp.connectionIdentity=()=>({host:'127.0.0.1',port});
+      f.directories.add('/system_data/priv/error/history');f.remote.set('/system_data/priv/error/history/00000001.json',Buffer.from('{"errorCode":"CE-108262-9"}'));
+      const result=await f.service.importConsoleLogs();
+      assert.equal(result.imported.find(item=>item.source==='ps5-error-history').ok,false);
+      assert.equal(f.service.timelineStatus({search:'ps5-error-history'}).events.length,0);
+    } finally {f.service.stop();fs.rmSync(f.root,{recursive:true,force:true});}
+  }
+});
 
 test('etaHEN INI patching preserves comments and unknown future keys', () => {
   const before = '# comment\nFTP=1\nFutureSetting=abc\n';
@@ -90,7 +180,7 @@ test('etaHEN INI patching preserves comments and unknown future keys', () => {
 test('service matrix covers every Chimera PS5 integration on unique ports', () => {
   const ports = SERVICE_DEFINITIONS.map(service => service.port);
   assert.equal(new Set(ports).size, ports.length);
-  for (const required of [1337, 2121, 9021, 6969, 8080, 8082, 8084, 9090, 9081, 9112, 3232, 12800]) {
+  for (const required of [1337, 2121, 9021, 6969, 8080, 8082, 8084, 9090, 9081, 9112, 9114, 3232, 12800]) {
     assert.ok(ports.includes(required), `missing service port ${required}`);
   }
 });
@@ -143,6 +233,12 @@ test('Itemzflow log center combines every available official log and tolerates m
     assert.equal(packet.health.warnings, 1);
     assert.equal(packet.latestProgress.progress, 50);
     assert.ok(packet.events.some(event => event.source === 'daemon'));
+    // A second status read downloads only what was added, not every log again.
+    const before = f.downloads.length;
+    f.remote.set('/data/itemzflow_daemon/daemon.log', Buffer.from('WARNING NFS mount retry\nmounted\n'));
+    const again = await f.service.itemzflowStatus();
+    assert.deepEqual(f.downloads.slice(before), [{ remotePath: '/data/itemzflow_daemon/daemon.log', startAt: 24 }]);
+    assert.equal(again.health.warnings, 1);
   } finally { f.service.stop(); fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
@@ -165,9 +261,14 @@ test('homebrew and plugins are inventoried with icons, priority and safe toggles
   const f = fixture();
   try {
     const homebrew = await f.service.scanHomebrew();
-    assert.equal(homebrew.items.length, 1);
-    assert.equal(homebrew.items[0].name, 'Demo');
-    assert.match(homebrew.items[0].iconUrl, /^\/pork-cache\/homebrew-icons\//);
+    assert.deepEqual(homebrew.items.map(item => item.name), ['Demo', 'ProsperoStore']);
+    const demo = homebrew.items.find(item => item.name === 'Demo');
+    assert.equal(demo.kind, 'loader');
+    assert.match(demo.iconUrl, /^\/pork-cache\/homebrew-icons\//);
+    // A native app (eboot.bin + sce_sys/param.json) is listed with its identity; one without param.json is not.
+    const store = homebrew.items.find(item => item.kind === 'native-app');
+    assert.deepEqual([store.titleId, store.version, store.executable], ['PPSA99000', '1.000.120', 'eboot.bin']);
+    await assert.rejects(f.service.launchHomebrew({ id: store.id }), /PS5 home screen|startscherm van de PS5/);
 
     let plugins = await f.service.scanPlugins();
     assert.equal(plugins.items.length, 2);
@@ -242,7 +343,7 @@ test('cheat catalog is filtered and paginated server-side', () => {
 test('remote source passwords never leave the encrypted secret interface', () => {
   const f = fixture();
   try {
-    const sources = f.service.saveRemoteSource({ label: 'Unraid', protocol: 'smb', host: 'server.example.test', path: '/Media/roms', username: 'chimera', password: 'secret' });
+    const sources = f.service.saveRemoteSource({ label: 'Unraid', protocol: 'smb', host: 'tower.local', path: '/Media/roms', username: 'chimera', password: 'secret' });
     assert.equal(sources.length, 1);
     assert.equal(sources[0].passwordConfigured, true);
     assert.equal(Object.prototype.hasOwnProperty.call(sources[0], 'password'), false);
@@ -317,4 +418,56 @@ test('Console Timeline persistence is opt-in, bounded, searchable and redacted',
     f.service.stop();
     assert.equal(fs.existsSync(path.join(f.paths.backups, 'ecosystem', 'timeline', 'events.jsonl')), true);
   } finally { f.service.stop(); fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('a project that only publishes betas still shows its newest release unless the owner chose stable', () => {
+  const f = fixture();
+  try {
+    const beta = { id: 1, tag: 'v1.11-beta', name: 'v1.11 Beta', prerelease: true, publishedAt: '2026-09-23T00:00:00Z', assets: [] };
+    fs.writeFileSync(path.join(f.paths.cache, 'ecosystem', 'components.json'), JSON.stringify({ schema: 2, checkedAt: Date.now(), releases: { 'kstuff-lite': { candidates: [beta] } } }));
+    const pick = () => f.service.listComponents().components.find(item => item.id === 'kstuff-lite');
+    assert.equal(pick().selectedReleaseChannel, 'preview');
+    assert.equal(pick().releaseChannelFallback, true);
+    assert.equal(pick().release.tag, 'v1.11-beta');
+    f.service.setReleaseChannel({ componentId: 'kstuff-lite', channel: 'stable' });
+    assert.equal(pick().selectedReleaseChannel, 'stable');
+    assert.equal(pick().release, null);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('console saves show the library name when Garlic only reports the title ID', async () => {
+  const db = {
+    listGames: () => [],
+    runQuery: sql => (/FROM titles/.test(sql) ? [{ id: 'PPSA04170', name: 'Evil Genius 2' }] : []),
+  };
+  const fetchImpl = async () => ({ ok: true, json: async () => ({ saves: [
+    { title_id: 'PPSA04170', title_name: 'PPSA04170', save_name: 'a' },
+    { title_id: 'CUSA00002', title_name: 'Reported Name', save_name: 'b' },
+    { title_id: 'PPSA09999', save_name: 'c' },
+  ] }) });
+  const { service } = fixture({ db, fetchImpl });
+  const { saves } = await service.listRemoteSaves();
+  assert.deepEqual(saves.map(save => save.title_name), ['Evil Genius 2', 'Reported Name', 'PPSA09999']);
+});
+
+test('the Saves page reuses a recent offline restore check instead of waiting on the PS5 again', async () => {
+  let calls = 0;
+  const fetchImpl = async () => { calls += 1; throw new Error('connect EHOSTUNREACH'); };
+  const { service } = fixture({ fetchImpl });
+  const first = await service.saveRestoreCapabilities();
+  assert.equal(first.online, false);
+  const second = await service.saveRestoreCapabilities();
+  assert.equal(second, first, 'the same answer comes back');
+  assert.equal(calls, 1, 'the PS5 is asked once');
+});
+
+test('a PS5 that answers on no port is probed once for pages that ask at the same time or just after', async () => {
+  const { service, settings } = fixture();
+  settings.set('ftp.host', '192.0.2.1'); // TEST-NET: never answers
+  const [first, second] = await Promise.all([service.serviceStatus(), service.serviceStatus()]);
+  assert.equal(first, second, 'a running probe is shared');
+  assert.ok(first.services.every(item => !item.reachable));
+  assert.equal(await service.serviceStatus(), first, 'an all-offline answer is reused for a short while');
+  settings.set('ftp.host', '192.0.2.2');
+  assert.notEqual(await service.serviceStatus(), first, 'another console is probed again');
 });

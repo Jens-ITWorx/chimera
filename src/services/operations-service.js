@@ -1,32 +1,56 @@
 'use strict';
+const { L } = require('../core/localized-message');
+const { withinTimeWindow, validTime } = require('../core/time-window');
 
 const crypto = require('crypto');
 const fs = require('fs');
 const net = require('net');
 const path = require('path');
 const JSZip = require('jszip');
+const { readZipEntryBounded } = require('../server/zip-limits');
 const nodeFetch = require('node-fetch');
 const { redact } = require('../platform/logger');
+const { redactBugReport, bugReportText, buildBugReportZip } = require('./bug-report-redaction');
 const { readBuildInfo } = require('../platform/build-info');
 const github = require('../github');
+const { createShadowMountReadOnlyClient } = require('./shadowmount-readonly-client');
 
 const TASK_DEFINITIONS = Object.freeze([
-  { id: 'library-scan', label: 'Gamebibliotheken scannen', defaultIntervalMinutes: 15, initialDelayMs: 4_000 },
-  { id: 'metadata-refresh', label: 'Gamemetadata verrijken', defaultIntervalMinutes: 30, initialDelayMs: 12_000 },
-  { id: 'game-update-refresh', label: 'Officiële game-updates controleren', defaultIntervalMinutes: 360, initialDelayMs: 20_000 },
-  { id: 'payload-sync', label: 'Payloadcatalogus synchroniseren', defaultIntervalMinutes: 360, initialDelayMs: 25_000 },
-  { id: 'ecosystem-refresh', label: 'Ecosysteemcatalogus synchroniseren', defaultIntervalMinutes: 360, initialDelayMs: 35_000 },
-  { id: 'cheat-sync', label: 'Cheats en patches synchroniseren', defaultIntervalMinutes: 1_440, initialDelayMs: 45_000 },
-  { id: 'ecosystem-health', label: 'Console Health controleren', defaultIntervalMinutes: 30, initialDelayMs: 60_000 },
-  { id: 'storage-audit', label: 'Opslag en integriteit controleren', defaultIntervalMinutes: 360, initialDelayMs: 70_000 },
-  { id: 'recovery-snapshot', label: 'Herstelpunt maken', defaultIntervalMinutes: 1_440, initialDelayMs: 90_000 },
-  { id: 'save-vault', label: 'Save Vault-snapshots maken', defaultIntervalMinutes: 1_440, initialDelayMs: 90_000, defaultEnabled: false },
-  { id: 'backup-replication', label: 'Back-ups naar tweede doel repliceren', defaultIntervalMinutes: 1_440, initialDelayMs: 110_000, defaultEnabled: false },
-  { id: 'backup-restore-drill', label: 'Laatste replicatie lokaal proefherstellen', defaultIntervalMinutes: 10_080, initialDelayMs: 130_000, defaultEnabled: false },
+  { id: 'library-scan', label: 'Scan game libraries', defaultIntervalMinutes: 15, initialDelayMs: 4_000 },
+  { id: 'metadata-refresh', label: 'Fill in game details', defaultIntervalMinutes: 30, initialDelayMs: 12_000 },
+  { id: 'game-update-refresh', label: 'Check official game updates', defaultIntervalMinutes: 360, initialDelayMs: 20_000 },
+  { id: 'payload-sync', label: 'Sync the payload catalog', defaultIntervalMinutes: 360, initialDelayMs: 25_000 },
+  { id: 'ecosystem-refresh', label: 'Sync the ecosystem catalog', defaultIntervalMinutes: 360, initialDelayMs: 35_000 },
+  { id: 'cheat-sync', label: 'Sync cheats and patches', defaultIntervalMinutes: 1_440, initialDelayMs: 45_000 },
+  { id: 'ecosystem-health', label: 'Check console health', defaultIntervalMinutes: 30, initialDelayMs: 60_000 },
+  { id: 'storage-audit', label: 'Check storage and integrity', defaultIntervalMinutes: 360, initialDelayMs: 70_000 },
+  { id: 'recovery-snapshot', label: 'Create a restore point', defaultIntervalMinutes: 1_440, initialDelayMs: 90_000 },
+  { id: 'save-vault', label: 'Create Save Vault snapshots', defaultIntervalMinutes: 1_440, initialDelayMs: 90_000, defaultEnabled: false, needsConsole: true },
+  { id: 'backup-replication', label: 'Copy backups to the second location', defaultIntervalMinutes: 1_440, initialDelayMs: 110_000, defaultEnabled: false },
+  { id: 'backup-restore-drill', label: 'Test restore the latest copy', defaultIntervalMinutes: 10_080, initialDelayMs: 130_000, defaultEnabled: false },
+  // Re-reads a bounded number of library bytes against their manifest (src/core/library-scrub.js).
+  // Off by default: on Unraid it would spin up array disks every night.
+  // Read-only console scan, also started when the PS5 becomes reachable again or shows other external
+  // drives (create-registry). On by default since 2026-11-17: the owner deletes games on the console and
+  // swaps external SSDs, and the library has to notice that without a button.
+  { id: 'console-rescan', label: 'Read what is on the PS5 again', defaultIntervalMinutes: 360, initialDelayMs: 140_000, needsConsole: true },
+  // Read-only: the trophy lists of the PS5 games on the console, kept for the Trophies page and the TV.
+  { id: 'trophy-refresh', label: 'Read trophies from the PS5', defaultIntervalMinutes: 360, initialDelayMs: 180_000, needsConsole: true },
+  // Read-only on the library: takes the three trophy files of games that are not installed out of
+  // their archive, one archive at a time, so their trophy set can be placed without waiting.
+  { id: 'trophy-set-prepare', label: 'Read trophy lists from library archives', defaultIntervalMinutes: 360, initialDelayMs: 200_000 },
+  // Read-only snapshots of emulator saves on the PS5 (register-native-homebrew-commands).
+  { id: 'emulator-save-vault', label: 'Back up emulator saves', defaultIntervalMinutes: 1_440, initialDelayMs: 160_000, defaultEnabled: false, needsConsole: true },
+  // Removes what Chimera itself left behind: downloads already handed over and the staged game copies
+  // of builds that failed or were cancelled a week ago. Never touches the library or a backup.
+  { id: 'housekeeping', label: 'Clean up temporary files', defaultIntervalMinutes: 1_440, initialDelayMs: 240_000 },
+  { id: 'library-scrub', label: 'Re-check library copies byte for byte', defaultIntervalMinutes: 1_440, initialDelayMs: 150_000, defaultEnabled: false },
 ]);
 
 const REMOTE_CONFIGS = Object.freeze([
   { id: 'etahen-config', label: 'etaHEN-configuratie', remotePath: '/data/etaHEN/config.ini', maxBytes: 256 * 1024 },
+  { id: 'pldmgr-config', label: 'Payload Manager configuration', remotePath: '/data/pldmgr/pldmgr_config.txt', maxBytes: 256 * 1024 },
+  { id: 'pldmgr-autoload', label: 'Payload Manager autoload', remotePath: '/data/pldmgr/autoload.txt', maxBytes: 64 * 1024 },
   { id: 'shadowmount-config', label: 'ShadowMount-configuratie', remotePath: '/data/shadowmount/config.ini', maxBytes: 256 * 1024 },
   { id: 'shadowmount-manual', label: 'ShadowMount manual.lst', remotePath: '/data/shadowmount/manual.lst', maxBytes: 512 * 1024 },
   { id: 'shadowmount-status', label: 'ShadowMount-status', remotePath: '/data/shadowmount/manual.status', maxBytes: 512 * 1024 },
@@ -41,7 +65,7 @@ const PARTIAL_FILE = /(?:\.part|\.partial|\.tmp|\.download|\.crdownload|\.aria2)
 
 function asText(value, maxBytes, label) {
   const text = String(value ?? '');
-  if (text.includes('\0')) throw new Error(`${label} bevat ongeldige nultekens.`);
+  if (text.includes('\0')) throw new Error(L(`${label} contains invalid null characters.`, `${label} bevat ongeldige nultekens.`));
   if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error(`${label} is te groot.`);
   return text.replace(/\r\n/g, '\n');
 }
@@ -132,7 +156,7 @@ function analyzeShadowMountConfig(input) {
     const key = line.slice(0, equals).trim().toLowerCase();
     const value = line.slice(equals + 1).trim();
     if (!/^[a-z][a-z0-9_]{0,63}$/.test(key)) { push('invalid', key, 'Configuratiesleutel bevat ongeldige tekens.', lineNumber); return; }
-    if (!knownKeys.has(key)) { push('unknown', key, 'Onbekende toekomstige key blijft behouden maar wordt niet geïnterpreteerd.', lineNumber); return; }
+    if (!knownKeys.has(key)) { push('unknown', key, L('Chimera does not know this setting. It keeps it as it is and does not use it.', 'Onbekende toekomstige key blijft behouden maar wordt niet geïnterpreteerd.'), lineNumber); return; }
     if (!SHADOW_REPEATABLE.has(key) && values[key] !== undefined) push('warning', key, 'Niet-herhaalbare key komt meermaals voor; upstream kan alleen de laatste waarde gebruiken.', lineNumber);
     if (SHADOW_REPEATABLE.has(key)) (values[key] ||= []).push(value); else values[key] = value;
     if (SHADOW_BOOLEAN_KEYS.has(key) && booleanValue(key, value) === null) push('invalid', key, 'Boolean moet 1/0, true/false, yes/no of on/off zijn.', lineNumber);
@@ -245,7 +269,7 @@ function parseShadowMountModel(manualText, statusText, games = []) {
       inManual: false,
       libraryMatch: Boolean(game),
       format,
-      warnings: recorded.state === 'deleted' ? ['Bron is door ShadowMountPlus als verwijderd geregistreerd en staat niet meer in manual.lst.'] : ['Statusrecord staat niet in de actuele manual.lst.'],
+      warnings: recorded.state === 'deleted' ? [L('ShadowMountPlus marked this folder as removed; it is no longer in manual.lst.', 'Bron is door ShadowMountPlus als verwijderd geregistreerd en staat niet meer in manual.lst.')] : [L('This folder is not in the current manual.lst.', 'Statusrecord staat niet in de actuele manual.lst.')],
     });
   }
   return {
@@ -279,12 +303,20 @@ function createOperationsService({
   localRoots = () => [],
   capabilities = {},
   version = '2.0.0',
+  shadowMountReadRequest,
+  // True while a large transfer runs; a task with notDuringTransfer waits for it.
+  isTransferActive = () => false,
+  // False while the PS5 is known to be offline; a task with needsConsole is then recorded as skipped.
+  isConsoleOnline = () => true,
+  // True once a Save Vault snapshot succeeded, which proves Garlic Save Manager answers. Never starts it.
+  saveHelperVerified = () => true,
 }) {
   const snapshotsRoot = path.join(paths.backups, 'operations');
   const operationsCache = path.join(paths.cache, 'operations');
   fs.mkdirSync(snapshotsRoot, { recursive: true, mode: 0o750 });
   fs.mkdirSync(operationsCache, { recursive: true, mode: 0o750 });
 
+  const shadowMountApi = createShadowMountReadOnlyClient({ request: shadowMountReadRequest });
   let schedulerTimer = null;
   let restoreInProgress = false;
   let cachedShadowMountModel = parseShadowMountModel('', '', []);
@@ -297,34 +329,65 @@ function createOperationsService({
       const item = stored?.[definition.id] || {};
       const intervalMinutes = Math.min(10_080, Math.max(5, Number(item.intervalMinutes) || definition.defaultIntervalMinutes));
       const enabled = item.enabled === undefined ? definition.defaultEnabled !== false : Boolean(item.enabled);
-      return { ...definition, enabled, intervalMinutes };
+      // Optional time window (local time) and condition; without them a task runs on its interval.
+      const windowStart = validTime(item.windowStart) ? item.windowStart : null;
+      const windowEnd = validTime(item.windowEnd) ? item.windowEnd : null;
+      return { ...definition, enabled, intervalMinutes, windowStart, windowEnd, notDuringTransfer: item.notDuringTransfer === true };
     });
   };
 
   const scheduleMap = () => Object.fromEntries(schedules().map(item => [item.id, {
     enabled: item.enabled,
     intervalMinutes: item.intervalMinutes,
+    ...(item.windowStart && item.windowEnd ? { windowStart: item.windowStart, windowEnd: item.windowEnd } : {}),
+    ...(item.notDuringTransfer ? { notDuringTransfer: true } : {}),
   }]));
 
-  function configureTask({ taskId, enabled, intervalMinutes }) {
+  function configureTask({ taskId, enabled, intervalMinutes, windowStart, windowEnd, notDuringTransfer }) {
     const definition = TASK_DEFINITIONS.find(item => item.id === String(taskId || ''));
     if (!definition) throw new Error('Onbekende automatiseringstaak.');
+    if ((enabled !== undefined && typeof enabled !== 'boolean')
+      || (notDuringTransfer !== undefined && typeof notDuringTransfer !== 'boolean')) {
+      throw new Error(L('Schedule switches must be true or false.', 'Schakelaars voor de planning moeten aan of uit zijn.'));
+    }
+    // CH-1914: automatic save snapshots only turn on after verified helper evidence.
+    if (definition.id === 'save-vault' && enabled === true && !saveHelperVerified()) {
+      throw Object.assign(new Error(L('Take one Save Vault snapshot by hand first, so Chimera knows Garlic Save Manager answers on your PS5.', 'Maak eerst één Save Vault-snapshot met de hand, zodat Chimera weet dat Garlic Save Manager op je PS5 antwoordt.')), { code: 'SAVE_HELPER_UNVERIFIED' });
+    }
     const current = scheduleMap();
-    current[definition.id] = {
-      enabled: enabled === undefined ? current[definition.id].enabled : Boolean(enabled),
-      intervalMinutes: intervalMinutes === undefined
-        ? current[definition.id].intervalMinutes
-        : Math.min(10_080, Math.max(5, Number(intervalMinutes) || definition.defaultIntervalMinutes)),
-    };
+    const merged = current[definition.id];
+    if (enabled !== undefined) merged.enabled = enabled;
+    if (intervalMinutes !== undefined) {
+      const interval = Number(intervalMinutes);
+      if (!['number', 'string'].includes(typeof intervalMinutes) || !String(intervalMinutes).trim() || !Number.isFinite(interval)) {
+        throw new Error(L('Enter a valid schedule interval in minutes.', 'Geef een geldig planningsinterval in minuten op.'));
+      }
+      merged.intervalMinutes = Math.min(10_080, Math.max(5, interval));
+    }
+    if (windowStart !== undefined || windowEnd !== undefined) {
+      const start = windowStart === undefined ? merged.windowStart : windowStart;
+      const end = windowEnd === undefined ? merged.windowEnd : windowEnd;
+      if ((start == null || start === '') && (end == null || end === '')) {
+        delete merged.windowStart;
+        delete merged.windowEnd;
+      } else if (typeof start === 'string' && typeof end === 'string' && validTime(start) && validTime(end)) {
+        Object.assign(merged, { windowStart: start, windowEnd: end });
+      } else {
+        throw new Error(L('Use a time window like 02:00 to 06:00.', 'Gebruik een tijdvenster zoals 02:00 tot 06:00.'));
+      }
+    }
+    if (notDuringTransfer === true) merged.notDuringTransfer = true;
+    else if (notDuringTransfer === false) delete merged.notDuringTransfer;
+    if ([enabled, intervalMinutes, windowStart, windowEnd, notDuringTransfer].every(value => value === undefined)) return status();
     settings.set('operations.automation', current);
-    nextDue.set(definition.id, Date.now() + current[definition.id].intervalMinutes * 60_000);
+    nextDue.set(definition.id, Date.now() + merged.intervalMinutes * 60_000);
     return status();
   }
 
   async function runTask(taskId, trigger = 'manual') {
     const definition = TASK_DEFINITIONS.find(item => item.id === String(taskId || ''));
     if (!definition) throw new Error('Onbekende automatiseringstaak.');
-    if (restoreInProgress) throw new Error('Databaseherstel is bezig; wacht tot dit voltooid is.');
+    if (restoreInProgress) throw new Error(L('A database restore is in progress; wait until it has completed.', 'Databaseherstel is bezig; wacht tot dit voltooid is.'));
     if (inFlight.has(definition.id)) return inFlight.get(definition.id);
 
     const promise = (async () => {
@@ -332,11 +395,11 @@ function createOperationsService({
       broadcast('operations:task-update', { taskId: definition.id, status: 'running', runId });
       try {
         let result;
-        if (definition.id === 'recovery-snapshot') result = await createSnapshot({ label: 'Automatisch herstelpunt', includeRemote: true, enforceRetention: true });
+        if (definition.id === 'recovery-snapshot') result = await createSnapshot({ label: L('Automatic restore point', 'Automatisch herstelpunt'), includeRemote: true, enforceRetention: true, kind: 'automatic' });
         else if (definition.id === 'storage-audit') result = await auditStorage();
         else {
           const runner = taskRunners[definition.id];
-          if (typeof runner !== 'function') throw new Error(`Taak ${definition.id} heeft geen uitvoerder.`);
+          if (typeof runner !== 'function') throw new Error(L(`Task ${definition.id} has no executor.`, `Taak ${definition.id} heeft geen uitvoerder.`));
           result = await runner();
         }
         db.finishAutomationRun(runId, { status: 'completed', summary: summarize(result) });
@@ -366,6 +429,18 @@ function createOperationsService({
       if (!task.enabled || inFlight.has(task.id)) continue;
       if (!nextDue.has(task.id)) nextDue.set(task.id, now + task.initialDelayMs);
       if (Number(nextDue.get(task.id)) <= now) {
+        // Outside its window or during a transfer the task stays due and runs at the first chance.
+        if (!withinTimeWindow(task.windowStart, task.windowEnd, new Date(now))) continue;
+        if (task.notDuringTransfer && isTransferActive()) continue;
+        // CH-1914: a console task due while the PS5 is offline is recorded as skipped, not failed, and waits
+        // one interval instead of retrying every tick.
+        if (task.needsConsole && !isConsoleOnline()) {
+          const runId = db.startAutomationRun({ task_id: task.id, trigger: 'scheduled' });
+          db.finishAutomationRun(runId, { status: 'skipped', summary: L('Skipped: the PS5 was offline.', 'Overgeslagen: de PS5 was offline.') });
+          broadcast('operations:task-update', { taskId: task.id, status: 'skipped', runId });
+          nextDue.set(task.id, now + task.intervalMinutes * 60_000);
+          continue;
+        }
         runTask(task.id, 'scheduled').catch(error => logger.warn('[Operations] Geplande taak mislukt', { taskId: task.id, error: error.message }));
       }
     }
@@ -374,7 +449,15 @@ function createOperationsService({
   function start() {
     if (schedulerTimer) return;
     const now = Date.now();
-    for (const task of schedules()) nextDue.set(task.id, now + task.initialDelayMs);
+    if (typeof db.interruptRunningAutomationRuns === 'function') db.interruptRunningAutomationRuns(now);
+    // A restart or deploy continues the schedule from the last completed run instead of running every
+    // task again a few minutes after start.
+    const runs = typeof db.listAutomationRuns === 'function' ? db.listAutomationRuns(500) : [];
+    for (const task of schedules()) {
+      const last = runs.find(run => run.task_id === task.id && run.status === 'completed');
+      const lastAt = Number(last?.started_at) || 0;
+      nextDue.set(task.id, lastAt ? Math.max(now + task.initialDelayMs, lastAt + task.intervalMinutes * 60_000) : now + task.initialDelayMs);
+    }
     schedulerTimer = setInterval(tick, 5_000);
     schedulerTimer.unref?.();
     logger.info('[Operations] Taakplanner gestart', { tasks: schedules().length });
@@ -401,7 +484,7 @@ function createOperationsService({
   }
 
   function snapshotPath(id) {
-    if (!SNAPSHOT_ID.test(String(id || ''))) throw new Error('Ongeldig herstelpunt-ID.');
+    if (!SNAPSHOT_ID.test(String(id || ''))) throw new Error(L('Invalid restore point ID.', 'Ongeldig herstelpunt-ID.'));
     return path.join(snapshotsRoot, id);
   }
 
@@ -409,13 +492,13 @@ function createOperationsService({
     const parent = path.posix.dirname(definition.remotePath);
     const name = path.posix.basename(definition.remotePath);
     const item = (await ftp.listDir(parent)).find(entry => entry.name === name && !entry.isDir);
-    if (!item) throw new Error('Bestand bestaat niet op de PS5.');
-    if (Number(item.size || 0) > definition.maxBytes) throw new Error('Remote bestand is groter dan de veiligheidslimiet.');
+    if (!item) throw new Error(L('File does not exist on the PS5.', 'Bestand bestaat niet op de PS5.'));
+    if (Number(item.size || 0) > definition.maxBytes) throw new Error(L('Remote file is larger than the safety limit.', 'Remote bestand is groter dan de veiligheidslimiet.'));
     const temporary = path.join(paths.tmp, `operations-${crypto.randomUUID()}.tmp`);
     try {
       await ftp.downloadFile(definition.remotePath, temporary);
       const buffer = fs.readFileSync(temporary);
-      if (buffer.length > definition.maxBytes) throw new Error('Remote bestand is groter dan de veiligheidslimiet.');
+      if (buffer.length > definition.maxBytes) throw new Error(L('Remote file is larger than the safety limit.', 'Remote bestand is groter dan de veiligheidslimiet.'));
       return buffer;
     } finally {
       try { fs.unlinkSync(temporary); } catch (_) {}
@@ -424,7 +507,7 @@ function createOperationsService({
 
   async function writeRemoteFile(definition, buffer) {
     const content = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
-    if (content.length > definition.maxBytes) throw new Error('Remote bestand is groter dan de veiligheidslimiet.');
+    if (content.length > definition.maxBytes) throw new Error(L('Remote file is larger than the safety limit.', 'Remote bestand is groter dan de veiligheidslimiet.'));
     const temporary = path.join(paths.tmp, `operations-${crypto.randomUUID()}.tmp`);
     try {
       fs.writeFileSync(temporary, content, { mode: 0o600 });
@@ -451,12 +534,18 @@ function createOperationsService({
       .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
   }
 
+  // Only automatic restore points rotate by the retention setting. Points made by hand or before a change
+  // stay until there are more than the overall cap, so a series of deploys never removes them.
+  const MAX_KEPT_POINTS = 90;
+  const automaticPoint = manifest => manifest.kind ? manifest.kind === 'automatic' : /^(Automatic restore point|Automatisch herstelpunt)$/.test(String(manifest.label || ''));
   function enforceSnapshotRetention() {
     const retention = Math.min(90, Math.max(2, Number(settings.get('operations.recovery.retention', 14)) || 14));
-    for (const stale of snapshotManifests().slice(retention)) fs.rmSync(snapshotPath(stale.id), { recursive: true, force: true });
+    const manifests = snapshotManifests();
+    const stale = [...manifests.filter(automaticPoint).slice(retention), ...manifests.filter(manifest => !automaticPoint(manifest)).slice(MAX_KEPT_POINTS)];
+    for (const manifest of stale) fs.rmSync(snapshotPath(manifest.id), { recursive: true, force: true });
   }
 
-  async function createSnapshot({ label = 'Handmatig herstelpunt', includeRemote = true, enforceRetention: shouldRetain = true } = {}) {
+  async function createSnapshot({ label = 'Handmatig herstelpunt', includeRemote = true, enforceRetention: shouldRetain = true, kind = 'manual' } = {}) {
     const date = new Date();
     const id = `${date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '')}-${crypto.randomBytes(4).toString('hex')}`;
     const target = snapshotPath(id);
@@ -466,6 +555,7 @@ function createOperationsService({
       schema: 2,
       id,
       label: String(label || 'Herstelpunt').trim().slice(0, 120),
+      kind: kind === 'automatic' ? 'automatic' : 'manual',
       createdAt: date.getTime(),
       createdAtIso: date.toISOString(),
       chimeraVersion: version,
@@ -505,41 +595,41 @@ function createOperationsService({
 
   function verifySnapshot(id, { requireHashes = false } = {}) {
     const source = snapshotPath(id);
-    if (!fs.existsSync(source)) throw new Error('Herstelpunt bestaat niet.');
+    if (!fs.existsSync(source)) throw new Error(L('Restore point does not exist.', 'Herstelpunt bestaat niet.'));
     let manifest;
     try { manifest = JSON.parse(fs.readFileSync(path.join(source, 'manifest.json'), 'utf8')); }
-    catch (_) { throw new Error('Herstelpuntmanifest is ongeldig.'); }
-    if (!manifest || manifest.id !== id || ![1, 2].includes(Number(manifest.schema))) throw new Error('Herstelpuntmanifest heeft een ongeldig schema of ID.');
-    if (!Array.isArray(manifest.files) || !Array.isArray(manifest.remote)) throw new Error('Herstelpuntmanifest mist bestandslijsten.');
+    catch (_) { throw new Error(L('Restore point manifest is invalid.', 'Herstelpuntmanifest is ongeldig.')); }
+    if (!manifest || manifest.id !== id || ![1, 2].includes(Number(manifest.schema))) throw new Error(L('Restore point manifest has an invalid schema or ID.', 'Herstelpuntmanifest heeft een ongeldig schema of ID.'));
+    if (!Array.isArray(manifest.files) || !Array.isArray(manifest.remote)) throw new Error(L('Restore point manifest is missing file lists.', 'Herstelpuntmanifest mist bestandslijsten.'));
     const topLevel = fs.readdirSync(source, { withFileTypes: true });
-    if (topLevel.some(item => !['manifest.json', 'chimera.db', 'settings.json', 'remote'].includes(item.name) || (item.name === 'remote' ? !item.isDirectory() : !item.isFile()))) throw new Error('Herstelpunt bevat een onverwacht bestand of bestandstype.');
+    if (topLevel.some(item => !['manifest.json', 'chimera.db', 'settings.json', 'remote'].includes(item.name) || (item.name === 'remote' ? !item.isDirectory() : !item.isFile()))) throw new Error(L('Restore point contains an unexpected file or file type.', 'Herstelpunt bevat een onverwacht bestand of bestandstype.'));
     const expectedLocal = new Set(['chimera.db', 'settings.json']);
     const localNames = manifest.files.map(file => String(file.name || ''));
-    if (localNames.length !== expectedLocal.size || new Set(localNames).size !== localNames.length || localNames.some(name => !expectedLocal.has(name))) throw new Error('Herstelpunt bevat een onverwachte lokale bestandslijst.');
+    if (localNames.length !== expectedLocal.size || new Set(localNames).size !== localNames.length || localNames.some(name => !expectedLocal.has(name))) throw new Error(L('Restore point contains an unexpected local file list.', 'Herstelpunt bevat een onverwachte lokale bestandslijst.'));
     const checked = [];
     let hashed = 0;
     for (const entry of manifest.files) {
       const file = path.join(source, entry.name);
-      if (!fs.existsSync(file) || !fs.statSync(file).isFile()) throw new Error(`Herstelpunt mist ${entry.name}.`);
+      if (!fs.existsSync(file) || !fs.statSync(file).isFile()) throw new Error(L(`Restore point is missing ${entry.name}.`, `Herstelpunt mist ${entry.name}.`));
       const buffer = fs.readFileSync(file);
-      if (Number(entry.bytes) !== buffer.length) throw new Error(`Bestandsgrootte van ${entry.name} klopt niet.`);
-      if (entry.name === 'chimera.db' && !validSqliteBuffer(buffer)) throw new Error('Hersteldatabase heeft geen geldige SQLite-header.');
+      if (Number(entry.bytes) !== buffer.length) throw new Error(L(`File size of ${entry.name} does not match.`, `Bestandsgrootte van ${entry.name} klopt niet.`));
+      if (entry.name === 'chimera.db' && !validSqliteBuffer(buffer)) throw new Error(L('Restore database has no valid SQLite header.', 'Hersteldatabase heeft geen geldige SQLite-header.'));
       if (entry.name === 'settings.json') {
         let parsed;
-        try { parsed = JSON.parse(buffer.toString('utf8')); } catch (_) { throw new Error('Herstelinstellingen bevatten ongeldige JSON.'); }
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Herstelinstellingen moeten een JSON-object zijn.');
+        try { parsed = JSON.parse(buffer.toString('utf8')); } catch (_) { throw new Error(L('Restore settings contain invalid JSON.', 'Herstelinstellingen bevatten ongeldige JSON.')); }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(L('Restore settings must be a JSON object.', 'Herstelinstellingen moeten een JSON-object zijn.'));
       }
       if (entry.sha256 != null) {
-        if (!SHA256.test(String(entry.sha256)) || sha256Buffer(buffer) !== entry.sha256) throw new Error(`SHA-256 van ${entry.name} klopt niet.`);
+        if (!SHA256.test(String(entry.sha256)) || sha256Buffer(buffer) !== entry.sha256) throw new Error(L(`SHA-256 of ${entry.name} does not match.`, `SHA-256 van ${entry.name} klopt niet.`));
         hashed += 1;
-      } else if (requireHashes) throw new Error(`SHA-256 ontbreekt voor ${entry.name}.`);
+      } else if (requireHashes) throw new Error(L(`SHA-256 is missing for ${entry.name}.`, `SHA-256 ontbreekt voor ${entry.name}.`));
       checked.push({ name: entry.name, bytes: buffer.length, hashed: Boolean(entry.sha256) });
     }
     const remoteDefinitions = new Map(REMOTE_CONFIGS.map(definition => [definition.id, definition]));
-    if (new Set(manifest.remote.map(entry => entry.id)).size !== manifest.remote.length) throw new Error('Herstelpunt bevat dubbele remote manifestentries.');
+    if (new Set(manifest.remote.map(entry => entry.id)).size !== manifest.remote.length) throw new Error(L('Restore point contains duplicate remote manifest entries.', 'Herstelpunt bevat dubbele remote manifestentries.'));
     for (const entry of manifest.remote) {
       const definition = remoteDefinitions.get(String(entry.id || ''));
-      if (!definition || entry.remotePath !== definition.remotePath || typeof entry.included !== 'boolean') throw new Error('Herstelpunt bevat een onbekende remote manifestentry.');
+      if (!definition || entry.remotePath !== definition.remotePath || typeof entry.included !== 'boolean') throw new Error(L('Restore point contains an unknown remote manifest entry.', 'Herstelpunt bevat een onbekende remote manifestentry.'));
     }
     const includedRemote = manifest.remote.filter(entry => entry.included === true);
     const remoteDirectory = path.join(source, 'remote');
@@ -547,18 +637,18 @@ function createOperationsService({
       ? fs.readdirSync(remoteDirectory, { withFileTypes: true }).map(item => ({ name: item.name, isFile: item.isFile() }))
       : [];
     const expectedRemoteNames = new Set(includedRemote.map(entry => `${entry.id}.bin`));
-    if (actualRemote.some(item => !item.isFile || !expectedRemoteNames.has(item.name)) || actualRemote.length !== expectedRemoteNames.size) throw new Error('Herstelpunt bevat een onverwachte remote bestandslijst.');
+    if (actualRemote.some(item => !item.isFile || !expectedRemoteNames.has(item.name)) || actualRemote.length !== expectedRemoteNames.size) throw new Error(L('Restore point contains an unexpected remote file list.', 'Herstelpunt bevat een onverwachte remote bestandslijst.'));
     for (const entry of includedRemote) {
       const definition = remoteDefinitions.get(String(entry.id || ''));
-      if (!definition || entry.remotePath !== definition.remotePath) throw new Error('Herstelpunt bevat een onbekend remote configuratiebestand.');
+      if (!definition || entry.remotePath !== definition.remotePath) throw new Error(L('Restore point contains an unknown remote configuration file.', 'Herstelpunt bevat een onbekend remote configuratiebestand.'));
       const file = path.join(source, 'remote', `${definition.id}.bin`);
-      if (!fs.existsSync(file) || !fs.statSync(file).isFile()) throw new Error(`Herstelpunt mist remote bestand ${definition.id}.`);
+      if (!fs.existsSync(file) || !fs.statSync(file).isFile()) throw new Error(L(`Restore point is missing remote file ${definition.id}.`, `Herstelpunt mist remote bestand ${definition.id}.`));
       const buffer = fs.readFileSync(file);
-      if (buffer.length > definition.maxBytes || Number(entry.bytes) !== buffer.length) throw new Error(`Remote bestand ${definition.id} overschrijdt de limiet of grootte klopt niet.`);
+      if (buffer.length > definition.maxBytes || Number(entry.bytes) !== buffer.length) throw new Error(L(`Remote file ${definition.id} exceeds the limit or its size does not match.`, `Remote bestand ${definition.id} overschrijdt de limiet of grootte klopt niet.`));
       if (entry.sha256 != null) {
-        if (!SHA256.test(String(entry.sha256)) || sha256Buffer(buffer) !== entry.sha256) throw new Error(`SHA-256 van ${definition.id} klopt niet.`);
+        if (!SHA256.test(String(entry.sha256)) || sha256Buffer(buffer) !== entry.sha256) throw new Error(L(`SHA-256 of ${definition.id} does not match.`, `SHA-256 van ${definition.id} klopt niet.`));
         hashed += 1;
-      } else if (requireHashes) throw new Error(`SHA-256 ontbreekt voor ${definition.id}.`);
+      } else if (requireHashes) throw new Error(L(`SHA-256 is missing for ${definition.id}.`, `SHA-256 ontbreekt voor ${definition.id}.`));
       checked.push({ name: `remote/${definition.id}.bin`, bytes: buffer.length, hashed: Boolean(entry.sha256) });
     }
     const expectedHashed = manifest.files.length + includedRemote.length;
@@ -567,12 +657,12 @@ function createOperationsService({
 
   async function importSnapshot(archive) {
     const buffer = Buffer.isBuffer(archive) ? archive : Buffer.from(archive || []);
-    if (!buffer.length || buffer.length > RECOVERY_ARCHIVE_MAX_BYTES) throw new Error('Recovery-archief ontbreekt of is groter dan 256 MB.');
+    if (!buffer.length || buffer.length > RECOVERY_ARCHIVE_MAX_BYTES) throw new Error(L('Recovery archive is missing or larger than 256 MB.', 'Recovery-archief ontbreekt of is groter dan 256 MB.'));
     let zip;
     try { zip = await JSZip.loadAsync(buffer, { checkCRC32: true, createFolders: false }); }
-    catch (_) { throw new Error('Recovery-archief is geen geldige ZIP of faalt de CRC-controle.'); }
+    catch (_) { throw new Error(L('Recovery archive is not a valid ZIP or fails the CRC check.', 'Recovery-archief is geen geldige ZIP of faalt de CRC-controle.')); }
     const entries = Object.values(zip.files);
-    if (!entries.length || entries.length > 16) throw new Error('Recovery-archief bevat een ongeldig aantal entries.');
+    if (!entries.length || entries.length > 16) throw new Error(L('Recovery archive contains an invalid number of entries.', 'Recovery-archief bevat een ongeldig aantal entries.'));
     const remoteIds = new Set(REMOTE_CONFIGS.map(item => item.id));
     const allowed = name => ['manifest.json', 'chimera.db', 'settings.json'].includes(name)
       || (name.startsWith('remote/') && name.endsWith('.bin') && remoteIds.has(name.slice(7, -4)));
@@ -581,12 +671,14 @@ function createOperationsService({
     for (const entry of entries) {
       const original = String(entry.unsafeOriginalName || entry.name || '');
       const normalized = String(entry.name || '');
-      if (original.includes('\\') || original.startsWith('/') || original.split('/').includes('..') || normalized !== original || (!entry.dir && !allowed(normalized))) throw new Error('Recovery-archief bevat een onbekend of onveilig pad.');
+      if (original.includes('\\') || original.startsWith('/') || original.split('/').includes('..') || normalized !== original || (!entry.dir && !allowed(normalized))) throw new Error(L('Recovery archive contains an unknown or unsafe path.', 'Recovery-archief bevat een onbekend of onveilig pad.'));
       if (entry.dir) {
-        if (normalized !== 'remote/') throw new Error('Recovery-archief bevat een onbekende map.');
+        if (normalized !== 'remote/') throw new Error(L('Recovery archive contains an unknown folder.', 'Recovery-archief bevat een onbekende map.'));
         continue;
       }
-      const content = await entry.async('nodebuffer');
+      // Counted while inflating, so a small archive cannot expand past the limit in memory.
+      const content = await readZipEntryBounded(entry, RECOVERY_UNPACKED_MAX_BYTES - totalBytes)
+        .catch(error => { throw error.code === 'ZIP_ENTRY_TOO_LARGE' ? new Error(L('The unpacked recovery archive exceeds 192 MB.', 'Uitgepakt recovery-archief overschrijdt 192 MB.')) : error; });
       totalBytes += content.length;
       if (totalBytes > RECOVERY_UNPACKED_MAX_BYTES) throw new Error('Uitgepakt recovery-archief overschrijdt 192 MB.');
       extracted.set(normalized, content);
@@ -594,8 +686,8 @@ function createOperationsService({
     for (const required of ['manifest.json', 'chimera.db', 'settings.json']) if (!extracted.has(required)) throw new Error(`Recovery-archief mist ${required}.`);
     let manifest;
     try { manifest = JSON.parse(extracted.get('manifest.json').toString('utf8')); }
-    catch (_) { throw new Error('Recovery-manifest bevat ongeldige JSON.'); }
-    if (Number(manifest.schema) !== 2 || !SNAPSHOT_ID.test(String(manifest.id || ''))) throw new Error('Alleen Chimera Recovery schema 2 met een geldig bron-ID kan worden geïmporteerd.');
+    catch (_) { throw new Error(L('Recovery manifest contains invalid JSON.', 'Recovery-manifest bevat ongeldige JSON.')); }
+    if (Number(manifest.schema) !== 2 || !SNAPSHOT_ID.test(String(manifest.id || ''))) throw new Error(L('Only Chimera Recovery schema 2 with a valid source ID can be imported.', 'Alleen Chimera Recovery schema 2 met een geldig bron-ID kan worden geïmporteerd.'));
     const date = new Date();
     const id = `${date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '')}-${crypto.randomBytes(4).toString('hex')}`;
     const target = snapshotPath(id);
@@ -620,25 +712,63 @@ function createOperationsService({
     }
   }
 
-  async function restoreSnapshot({ id, restoreRemote = true } = {}) {
-    if (restoreInProgress) throw new Error('Er loopt al een databaseherstel.');
-    if (inFlight.size) throw new Error('Wacht tot de actieve onderhoudstaak voltooid is voordat je herstelt.');
+  // What a restore point would change, without changing anything: per console config whether the
+  // stored copy differs from what is on the PS5 now (lines added/removed), plus its database and
+  // settings sizes. Reading the console is read-only.
+  async function previewRestore({ id } = {}) {
+    const source = snapshotPath(id);
+    if (!fs.existsSync(source)) throw new Error(L('Restore point does not exist.', 'Herstelpunt bestaat niet.'));
+    const lines = text => String(text || '').replace(/\r\n/g, '\n').split('\n');
+    const remote = [];
+    for (const definition of REMOTE_CONFIGS) {
+      const file = path.join(source, 'remote', `${definition.id}.bin`);
+      if (!fs.existsSync(file)) continue;
+      const stored = fs.readFileSync(file).toString('utf8');
+      let current = null;
+      try { const buffer = await readRemoteFile(definition); current = buffer ? buffer.toString('utf8') : ''; } catch (error) { remote.push({ id: definition.id, label: definition.label, readable: false, error: error.message }); continue; }
+      const before = new Set(lines(current)); const after = new Set(lines(stored));
+      remote.push({ id: definition.id, label: definition.label, readable: true, same: stored === current,
+        linesAdded: [...after].filter(line => line && !before.has(line)).length, linesRemoved: [...before].filter(line => line && !after.has(line)).length });
+    }
+    const size = name => { try { return fs.statSync(path.join(source, name)).size; } catch (_) { return null; } };
+    return { id, parts: { database: { bytes: size('chimera.db') }, settings: { bytes: size('settings.json') } }, remote };
+  }
+
+  // parts: which of 'database' and 'settings' to restore (default both, as before); remoteIds: which
+  // console configs (default all when restoreRemote is on). A safety restore point is made first.
+  async function restoreSnapshot({ id, restoreRemote = true, parts = ['database', 'settings'], remoteIds = null } = {}) {
+    if (restoreInProgress) throw new Error(L('A database restore is already running.', 'Er loopt al een databaseherstel.'));
+    if (inFlight.size) throw new Error(L('Wait until the active maintenance task has completed before restoring.', 'Wacht tot de actieve onderhoudstaak voltooid is voordat je herstelt.'));
     restoreInProgress = true;
     try {
     const source = snapshotPath(id);
-    if (!fs.existsSync(source)) throw new Error('Herstelpunt bestaat niet.');
+    if (!fs.existsSync(source)) throw new Error(L('Restore point does not exist.', 'Herstelpunt bestaat niet.'));
     const verification = verifySnapshot(id);
-    if (!verification.ok) throw new Error('Herstelpuntverificatie is mislukt.');
+    if (!verification.ok) throw new Error(L('Restore point verification failed.', 'Herstelpuntverificatie is mislukt.'));
     await createSnapshot({ label: `Voor herstel van ${id}`, includeRemote: restoreRemote, enforceRetention: false });
     const databaseFile = path.join(source, 'chimera.db');
     const settingsFile = path.join(source, 'settings.json');
-    if (!fs.existsSync(databaseFile) || !fs.existsSync(settingsFile)) throw new Error('Herstelpunt is onvolledig.');
-    const restoredDatabase = db.restoreDatabaseBuffer(fs.readFileSync(databaseFile));
-    settings.replace(JSON.parse(fs.readFileSync(settingsFile, 'utf8')));
+    if (!fs.existsSync(databaseFile) || !fs.existsSync(settingsFile)) throw new Error(L('Restore point is incomplete.', 'Herstelpunt is onvolledig.'));
+    // Restore exactly the bytes that match the manifest, read once, not a second read after verification.
+    const manifest = JSON.parse(fs.readFileSync(path.join(source, 'manifest.json'), 'utf8'));
+    const verifiedBytes = file => {
+      const buffer = fs.readFileSync(file);
+      const entry = manifest.files.find(item => item.name === path.basename(file));
+      if (!entry || Number(entry.bytes) !== buffer.length || (entry.sha256 != null && sha256Buffer(buffer) !== entry.sha256))
+        throw new Error(`${path.basename(file)} changed after verification; nothing was restored.`);
+      return buffer;
+    };
+    const wanted = new Set(Array.isArray(parts) ? parts : []);
+    // Both are verified before anything is written, so a damaged point restores nothing.
+    const databaseBytes = verifiedBytes(databaseFile);
+    const settingsBytes = verifiedBytes(settingsFile);
+    const restoredDatabase = wanted.has('database') ? db.restoreDatabaseBuffer(databaseBytes) : null;
+    if (wanted.has('settings')) settings.replace(JSON.parse(settingsBytes.toString('utf8')));
     for (const task of schedules()) nextDue.set(task.id, Date.now() + task.intervalMinutes * 60_000);
     const remote = [];
     if (restoreRemote) {
       for (const definition of REMOTE_CONFIGS) {
+        if (Array.isArray(remoteIds) && !remoteIds.includes(definition.id)) continue;
         const file = path.join(source, 'remote', `${definition.id}.bin`);
         if (!fs.existsSync(file)) continue;
         try {
@@ -647,7 +777,7 @@ function createOperationsService({
         } catch (error) { remote.push({ id: definition.id, restored: false, error: error.message }); }
       }
     }
-    return { ok: true, id, database: restoredDatabase, remote };
+    return { ok: true, id, parts: [...wanted], database: restoredDatabase, remote };
     } finally {
       restoreInProgress = false;
     }
@@ -655,7 +785,7 @@ function createOperationsService({
 
   async function exportSnapshot(id) {
     const source = snapshotPath(id);
-    if (!fs.existsSync(source)) throw new Error('Herstelpunt bestaat niet.');
+    if (!fs.existsSync(source)) throw new Error(L('Restore point does not exist.', 'Herstelpunt bestaat niet.'));
     verifySnapshot(id);
     const zip = new JSZip();
     const addDirectory = (directory, prefix = '') => {
@@ -689,7 +819,7 @@ function createOperationsService({
     const report = {
       generatedAt: Date.now(),
       generatedAtIso: new Date().toISOString(),
-      roots: [], missingBackups: [], duplicateBackups: [], partialFiles: [], orphanGameFolders: [],
+      roots: [], missingBackups: [], supersededBackups: [], duplicateBackups: [], partialFiles: [], orphanGameFolders: [],
       summary: {},
     };
     for (const root of roots) {
@@ -714,9 +844,12 @@ function createOperationsService({
         }
       } catch (error) { item.scanError = error.message; }
     }
-    report.missingBackups = backups
-      .filter(item => item.backup_path && !fs.existsSync(item.backup_path))
-      .map(item => ({ id: item.id, gameId: item.game_id, path: item.backup_path }));
+    // An old backup row whose path is gone is not a missing backup when the game is present in the library:
+    // the library copy is the backup. It is listed apart so the row can be tidied, and nothing is removed.
+    const inLibrary = new Set((typeof db.titlesWithLibraryCopy === 'function' ? db.titlesWithLibraryCopy() : []).map(id => String(id).toUpperCase()));
+    const gone = backups.filter(item => item.backup_path && !fs.existsSync(item.backup_path)).map(item => ({ id: item.id, gameId: item.game_id, path: item.backup_path }));
+    report.missingBackups = gone.filter(item => !inLibrary.has(String(item.gameId || '').toUpperCase()));
+    report.supersededBackups = gone.filter(item => inLibrary.has(String(item.gameId || '').toUpperCase()));
     const byGame = new Map();
     for (const backup of backups) {
       if (!backup.game_id) continue;
@@ -731,6 +864,7 @@ function createOperationsService({
       games: games.length,
       backups: backups.length,
       missingBackups: report.missingBackups.length,
+      supersededBackups: report.supersededBackups.length,
       duplicateGames: report.duplicateBackups.length,
       partialFiles: report.partialFiles.length,
       orphanGameFolders: report.orphanGameFolders.length,
@@ -766,7 +900,7 @@ function createOperationsService({
       loader: asText(input.loader, 64, 'Loader').trim(),
       notes: asText(input.notes, 2_000, 'Notities').trim(),
     };
-    if (profile.firmware && !parseVersion(profile.firmware)) throw new Error('Firmwareversie is ongeldig.');
+    if (profile.firmware && !parseVersion(profile.firmware)) throw new Error(L('Firmware version is invalid.', 'Firmwareversie is ongeldig.'));
     settings.set('operations.compatibility', profile);
     return compatibilityReport();
   }
@@ -775,24 +909,44 @@ function createOperationsService({
     const profile = getProfile();
     const checks = [];
     const firmware = parseVersion(profile.firmware);
-    if (!firmware) checks.push({ id: 'firmware', label: 'etaHEN firmwarebereik', status: 'unknown', detail: 'Vul de PS5-firmware in voor een controle.' });
+    if (!firmware) checks.push({ id: 'firmware', label: L('etaHEN firmware range', 'etaHEN-firmwarebereik'), status: 'unknown', detail: L('Enter your PS5 firmware to check it.', 'Vul de PS5-firmware in voor een controle.') });
     else {
       const minimum = compareVersions(profile.firmware, '1.00');
       const maximum = compareVersions(profile.firmware, '10.01');
       checks.push({
-        id: 'firmware', label: 'etaHEN firmwarebereik',
+        id: 'firmware', label: L('etaHEN firmware range', 'etaHEN-firmwarebereik'),
         status: minimum >= 0 && maximum <= 0 ? 'compatible' : 'warning',
-        detail: minimum >= 0 && maximum <= 0 ? 'Valt binnen het officieel vermelde etaHEN-bereik 1.00–10.01.' : 'Valt buiten het officieel vermelde etaHEN-bereik 1.00–10.01.',
+        detail: minimum >= 0 && maximum <= 0 ? L('Within the official etaHEN range 1.00–10.01.', 'Valt binnen het officieel vermelde etaHEN-bereik 1.00–10.01.') : L('Outside the official etaHEN range 1.00–10.01.', 'Valt buiten het officieel vermelde etaHEN-bereik 1.00–10.01.'),
       });
     }
     const kstuff = compareVersions(profile.kstuffVersion, '1.07');
     checks.push({
       id: 'shadowmount-kstuff', label: 'ShadowMountPlus / kstuff-lite',
       status: kstuff == null ? 'unknown' : kstuff >= 0 ? 'compatible' : 'warning',
-      detail: kstuff == null ? 'Vul de kstuff-lite-versie in.' : kstuff >= 0 ? 'Voldoet aan de vereiste kstuff-lite 1.07 of nieuwer.' : 'ShadowMountPlus vermeldt kstuff-lite 1.07 of nieuwer als vereiste.',
+      detail: kstuff == null ? L('Enter your kstuff-lite version.', 'Vul de kstuff-lite-versie in.') : kstuff >= 0 ? L('Meets the required kstuff-lite 1.07 or newer.', 'Voldoet aan de vereiste kstuff-lite 1.07 of nieuwer.') : L('ShadowMountPlus needs kstuff-lite 1.07 or newer.', 'ShadowMountPlus vermeldt kstuff-lite 1.07 of nieuwer als vereiste.'),
     });
-    checks.push({ id: 'payloads', label: 'Overige payloads', status: 'unknown', detail: 'Payloadcompatibiliteit blijft onbekend tenzij de bron dit expliciet vermeldt.' });
+    // Plaintext fPKGs need more than mounts: the same bar as the fPKG dialog's console check.
+    const fpkgKstuff = compareVersions(profile.kstuffVersion, '1.11');
+    const fpkgFirmware = firmware ? compareVersions(profile.firmware, '11.60') : null;
+    const fpkgKnown = fpkgKstuff != null && fpkgFirmware != null;
+    const fpkgVersionSupported = fpkgKnown && fpkgKstuff >= 0 && fpkgFirmware <= 0;
+    checks.push({
+      id: 'fpkg-kstuff', evidence: 'declared-profile', runtimeVerified: false, label: L('Plaintext fPKG / kstuff-lite', 'Plaintext-fPKG / kstuff-lite'),
+      status: !fpkgKnown ? 'unknown' : fpkgVersionSupported ? 'compatible' : 'warning',
+      detail: !fpkgKnown ? L('Enter firmware and kstuff-lite version.', 'Vul firmware en kstuff-lite-versie in.') : fpkgVersionSupported ? L('Version requirements match; PPR, ShadowMountPlus and the active runtime still need console verification.', "Versievereisten kloppen; PPR, ShadowMountPlus en de actieve runtime moeten nog op de console worden gecontroleerd.") : L('Plaintext fPKGs need kstuff-lite 1.11 or newer on firmware 11.60 or lower.', "Plaintext-fPKG's vragen kstuff-lite 1.11 of nieuwer op firmware 11.60 of lager."),
+    });
+    checks.push({ id: 'payloads', label: L('Other payloads', 'Overige payloads'), status: 'unknown', detail: L('Unknown unless the project itself says so.', 'Payloadcompatibiliteit blijft onbekend tenzij de bron dit expliciet vermeldt.') });
     return { profile, checks, sourcesVerifiedAt: '2026-07-15' };
+  }
+
+  // The library view asks often (every search and filter). It may reuse a recent answer instead of
+  // reading three files from the PS5 each time; concurrent callers share one read.
+  let shadowMountLast = null; let shadowMountInFlight = null;
+  async function shadowMountStatusCached(maxAgeMs = 0) {
+    const age = Math.max(0, Math.min(300_000, Number(maxAgeMs) || 0));
+    if (age && shadowMountLast && Date.now() - shadowMountLast.at <= age) return shadowMountLast.value;
+    if (!shadowMountInFlight) shadowMountInFlight = shadowMountStatus().finally(() => { shadowMountInFlight = null; });
+    return shadowMountInFlight;
   }
 
   async function shadowMountStatus() {
@@ -802,7 +956,10 @@ function createOperationsService({
       try { files[id] = { ok: true, text: (await readRemoteFile(definition)).toString('utf8') }; }
       catch (error) { files[id] = { ok: false, error: error.message, text: '' }; }
     }
-    const games = typeof db.listGames === 'function' ? db.listGames({}) : [];
+    // Every title, not just the first page: only the ID and names are needed to match.
+    const games = typeof db.runQuery === 'function'
+      ? db.runQuery("SELECT t.title_id AS game_id, t.name AS title, g.prospero_name FROM titles t LEFT JOIN games g ON UPPER(g.game_id) = UPPER(t.title_id)") || []
+      : typeof db.listGames === 'function' ? db.listGames({}) : [];
     cachedShadowMountModel = parseShadowMountModel(
       files['shadowmount-manual']?.text || '',
       files['shadowmount-status']?.text || '',
@@ -811,7 +968,9 @@ function createOperationsService({
     const preflight = files['shadowmount-config']?.ok
       ? analyzeShadowMountConfig(files['shadowmount-config'].text)
       : null;
-    return { connected: ftp.isConnected() || ftp.hasCredentials(), files, model: cachedShadowMountModel, preflight };
+    const packet = { connected: ftp.isConnected() || ftp.hasCredentials(), files, model: cachedShadowMountModel, preflight, api: shadowMountApi.status() };
+    shadowMountLast = { at: Date.now(), value: packet };
+    return packet;
   }
 
   async function shadowMountProposal() {
@@ -870,7 +1029,7 @@ function createOperationsService({
   }
 
   async function saveShadowMount({ config, manual, confirmation } = {}) {
-    if (config === undefined && manual === undefined) throw new Error('Geen ShadowMount-wijzigingen ontvangen.');
+    if (config === undefined && manual === undefined) throw new Error(L('No ShadowMount changes received.', 'Geen ShadowMount-wijzigingen ontvangen.'));
     const validated = {};
     let preflight = null;
     if (config !== undefined) {
@@ -881,15 +1040,15 @@ function createOperationsService({
         throw new Error(`ShadowMount-config faalt de preflight${first?.line ? ` op regel ${first.line}` : ''}: ${first?.message || 'ongeldige configuratie'}`);
       }
       if (preflight.requiresRiskConfirmation && confirmation !== preflight.confirmationPhrase) {
-        throw new Error(`Risicovolle ShadowMount-config vereist exact: ${preflight.confirmationPhrase}`);
+        throw new Error(L(`A risky ShadowMount config requires exactly: ${preflight.confirmationPhrase}`, `Risicovolle ShadowMount-config vereist exact: ${preflight.confirmationPhrase}`));
       }
     }
     if (manual !== undefined) {
       const text = asText(manual, 256 * 1024, 'manual.lst');
       const lines = text.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#'));
-      if (lines.length > 500) throw new Error('manual.lst mag maximaal 500 actieve regels bevatten.');
+      if (lines.length > 500) throw new Error(L('manual.lst may contain at most 500 active lines.', 'manual.lst mag maximaal 500 actieve regels bevatten.'));
       for (const line of lines) {
-        if (!line.startsWith('/') || line.includes('..')) throw new Error(`Ongeldig absoluut pad in manual.lst: ${line.slice(0, 100)}`);
+        if (!line.startsWith('/') || line.includes('..')) throw new Error(L(`Invalid absolute path in manual.lst: ${line.slice(0, 100)}`, `Ongeldig absoluut pad in manual.lst: ${line.slice(0, 100)}`));
       }
       validated.manual = text;
     }
@@ -909,7 +1068,7 @@ function createOperationsService({
 
   function ps5Host() {
     const host = String(settings.get('ftp.host', '') || '').trim();
-    if (!host || host.length > 253 || /[\s\0/:]/.test(host)) throw new Error('Stel eerst een geldig PS5-hostadres in.');
+    if (!host || host.length > 253 || /[\s\0/:]/.test(host)) throw new Error(L('Set a valid PS5 host address first.', 'Stel eerst een geldig PS5-hostadres in.'));
     return host;
   }
 
@@ -967,7 +1126,7 @@ function createOperationsService({
         socket.destroy();
         if (error) reject(error); else resolve(value);
       };
-      socket.setTimeout(10_000, () => finish(new Error('etaHEN DPI reageerde niet op tijd.')));
+      socket.setTimeout(10_000, () => finish(new Error(L('etaHEN DPI did not respond in time.', 'etaHEN DPI reageerde niet op tijd.'))));
       socket.once('connect', () => socket.write(JSON.stringify({ url: parsed.href })));
       socket.on('data', chunk => {
         response += chunk.toString('utf8');
@@ -985,10 +1144,10 @@ function createOperationsService({
             if (!['0', 0].includes(parsedResponse?.res)) finish(new Error('etaHEN DPI weigerde de packagehandoff.'));
             else finish(null, { ok: true, handoffAccepted: true, installed: false, requiresPostScan: true, response: parsedResponse });
           }
-          catch (_) { finish(new Error(`Ongeldig etaHEN DPI-antwoord: ${response.slice(0, 200)}`)); }
+          catch (_) { finish(new Error(L(`Invalid etaHEN DPI response: ${response.slice(0, 200)}`, `Ongeldig etaHEN DPI-antwoord: ${response.slice(0, 200)}`))); }
         }
       });
-      socket.once('error', error => finish(new Error(`etaHEN DPI niet bereikbaar: ${error.message}`)));
+      socket.once('error', error => finish(new Error(L(`etaHEN DPI not reachable: ${error.message}`, `etaHEN DPI niet bereikbaar: ${error.message}`))));
     });
   }
 
@@ -1016,27 +1175,44 @@ function createOperationsService({
     });
   }
 
+  // Values this installation knows to be personal; they are replaced literally, on top of the patterns.
+  function knownPersonalValues() {
+    const hostOf = value => String(value || '').trim().replace(/^https?:\/\//i, '').replace(/[/:].*$/, '');
+    const profiles = settings.get('consoleProfiles.state', null)?.profiles;
+    const addresses = [
+      settings.get('ftp.host', ''),
+      ...(Array.isArray(profiles) ? profiles.map(profile => profile?.host) : []),
+      hostOf(process.env.CHIMERA_PUBLIC_ORIGIN),
+      ...String(process.env.CHIMERA_ALLOWED_HOSTS || '').split(',').map(hostOf),
+    ];
+    return {
+      addresses: addresses.filter(value => value && !['localhost', '127.0.0.1', 'chimera'].includes(value)),
+      users: [settings.get('ftp.user', ''), settings.get('admin.username', '')],
+    };
+  }
+
+  async function bugReportPreview() {
+    return { text: bugReportText(redactBugReport(await diagnosticsSummary(), knownPersonalValues())) };
+  }
+
+  // Only a download for the user; Chimera sends the report nowhere.
   async function exportDiagnostics() {
-    const zip = new JSZip();
-    const summary = await diagnosticsSummary();
-    zip.file('diagnostics.json', JSON.stringify(summary, null, 2) + '\n');
-    zip.file('README.txt', 'Chimera diagnostiekbundel\nBevat geen wachtwoorden, tokens of webhooks.\n');
-    return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 6 } });
+    return buildBugReportZip((await bugReportPreview()).text);
   }
 
   return {
     start, stop, status, configureTask, runTask,
     listRuns: limit => db.listAutomationRuns(limit),
     listSnapshots: snapshotManifests,
-    createSnapshot, verifySnapshot, importSnapshot, restoreSnapshot, exportSnapshot, deleteSnapshot,
+    createSnapshot, verifySnapshot, importSnapshot, restoreSnapshot, previewRestore, exportSnapshot, deleteSnapshot,
     auditStorage, latestStorageAudit,
     getProfile: compatibilityReport, setProfile,
-    shadowMountStatus, shadowMountProposal, shadowMountForGame, shadowMountPreflight: analyzeShadowMountConfig, saveShadowMount, shadowMountLogs,
+    shadowMountStatus, shadowMountStatusCached, shadowMountApiRead: operation => shadowMountApi.read(operation), shadowMountProposal, shadowMountForGame, shadowMountPreflight: analyzeShadowMountConfig, saveShadowMount, shadowMountLogs,
     packageStatus,
     listPackages: () => fetchVoidPkg('/list'),
     packageProgress: () => fetchVoidPkg('/progress'),
     installPackageUrl,
-    diagnosticsSummary, diagnosticsLogs: logTail, exportDiagnostics,
+    diagnosticsSummary, diagnosticsLogs: logTail, exportDiagnostics, bugReportPreview,
   };
 }
 

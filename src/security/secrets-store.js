@@ -3,7 +3,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { atomicWrite } = require('../persistence/settings-store');
+const { atomicWrite, assertStoreWritable } = require('../persistence/settings-store');
 
 function readOrCreateKey(keyFile) {
   fs.mkdirSync(path.dirname(keyFile), { recursive: true, mode: 0o700 });
@@ -12,6 +12,10 @@ function readOrCreateKey(keyFile) {
     fs.writeFileSync(keyFile, key.toString('base64') + '\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     return key;
   }
+  return readKey(keyFile);
+}
+
+function readKey(keyFile) {
   const raw = fs.readFileSync(keyFile, 'utf8').trim();
   const key = /^[a-f0-9]{64}$/i.test(raw) ? Buffer.from(raw, 'hex') : Buffer.from(raw, 'base64');
   if (key.length !== 32) throw new Error('APP_SECRET_KEY_FILE moet een 32-byte sleutel bevatten (base64 of hex).');
@@ -22,12 +26,13 @@ class SecretsStore {
   constructor({ filePath, keyFile }) {
     this.filePath = filePath;
     this.keyFile = keyFile;
-    this.key = readOrCreateKey(keyFile);
+    this.key = fs.existsSync(filePath) ? readKey(keyFile) : readOrCreateKey(keyFile);
     this.data = {};
     if (fs.existsSync(filePath)) this.data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
   }
 
   set(name, value) {
+    assertStoreWritable(this);
     if (value == null || value === '') {
       delete this.data[name];
     } else {
@@ -41,6 +46,15 @@ class SecretsStore {
         data: encrypted.toString('base64'),
       };
     }
+    this.save();
+  }
+
+  draft() {
+    return Object.assign(Object.create(SecretsStore.prototype), { data: structuredClone(this.data), key: this.key, save() {} });
+  }
+
+  save() {
+    assertStoreWritable(this);
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
     atomicWrite(this.filePath, JSON.stringify(this.data, null, 2) + '\n', 0o600);
   }
@@ -57,4 +71,4 @@ class SecretsStore {
   status(name) { return { configured: this.has(name), masked: this.has(name) ? '••••••••' : '' }; }
 }
 
-module.exports = { SecretsStore, readOrCreateKey };
+module.exports = { SecretsStore, readKey, readOrCreateKey };

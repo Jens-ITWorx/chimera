@@ -1,4 +1,7 @@
 'use strict';
+const { L } = require('../core/localized-message');
+const { compareVersions } = require('../core/version-compare');
+const { RECORDS: UPSTREAM } = require('./upstream-register');
 
 const crypto = require('crypto');
 const dgram = require('dgram');
@@ -14,22 +17,38 @@ const JOB_EXECUTION_TTL_MS = 15 * 60_000;
 const WORKER_ACTIONS = Object.freeze(['diagnose', 'open-client', 'start-session', 'stop-session', 'install-client', 'update-client']);
 const DISPLAY_MODES = Object.freeze(['windowed', 'fullscreen', 'zoom', 'stretch']);
 
+// CH-1904/R10: how the chiaki-ng a helper found relates to the newest observed release.
+function compareClientVersion(found, latest) {
+  const clean = value => { const match = /^v?(\d+(?:\.\d+){0,3})$/i.exec(String(value || '').trim()); return match ? match[1] : null; };
+  const order = clean(found) && clean(latest) ? compareVersions(clean(found), clean(latest)) : null;
+  return order == null ? 'unknown' : order < 0 ? 'outdated' : order > 0 ? 'newer' : 'current';
+}
+
+function clientSetup() {
+  const register = L('Open chiaki-ng once and register your PS5 with your PSN account ID and the code from Settings > System > Remote Play > Link Device on the PS5.', 'Open chiaki-ng één keer en registreer je PS5 met je PSN-account-ID en de code uit Instellingen > Systeem > Remote Play > Apparaat koppelen op de PS5.');
+  return [
+    { id: 'windows', label: 'Windows', steps: [L('Download the helper above and start it on this PC.', 'Download de helper hierboven en start hem op deze pc.'), L('Choose Install client: the helper downloads the release and checks its published SHA-256.', 'Kies Client installeren: de helper downloadt de release en controleert de gepubliceerde SHA-256.'), register] },
+    { id: 'macos', label: 'macOS', steps: [L('Install it with Homebrew: brew install --cask streetpea/streetpea/chiaki-ng', 'Installeer met Homebrew: brew install --cask streetpea/streetpea/chiaki-ng'), L('Download the helper above and start it on this Mac.', 'Download de helper hierboven en start hem op deze Mac.'), register] },
+    { id: 'linux', label: 'Linux / Steam Deck', steps: [L('Install it with Flatpak: flatpak install flathub io.github.streetpea.Chiaki4deck', 'Installeer met Flatpak: flatpak install flathub io.github.streetpea.Chiaki4deck'), L('Download the helper above and start it on this computer.', 'Download de helper hierboven en start hem op deze computer.'), register] },
+  ];
+}
+
 function safeText(value, limit = 256) {
   return String(value == null ? '' : value).replace(/[\0\r\n]+/g, ' ').trim().slice(0, limit);
 }
 
 function safeHost(value) {
   const host = String(value || '').trim();
-  if (!host || host.length > 253 || /[\s\0/:]/.test(host)) throw new Error('Ongeldig PS5-hostadres.');
+  if (!host || host.length > 253 || /[\s\0/:]/.test(host)) throw new Error(L('Invalid PS5 host address.', 'Ongeldig PS5-hostadres.'));
   return host;
 }
 
 function safeOrigin(value) {
   let origin;
-  try { origin = new URL(String(value || '')); } catch (_) { throw new Error('Ongeldige Chimera-origin.'); }
+  try { origin = new URL(String(value || '')); } catch (_) { throw new Error(L('Invalid Chimera origin.', 'Ongeldige Chimera-origin.')); }
   const loopback = ['localhost', '127.0.0.1', '::1'].includes(origin.hostname);
   if ((origin.protocol !== 'https:' && !(loopback && origin.protocol === 'http:')) || origin.username || origin.password || origin.search || origin.hash || !['', '/'].includes(origin.pathname)) {
-    throw new Error('De Remote Play-worker vereist een zuivere HTTPS-origin.');
+    throw new Error(L('The Remote Play worker requires a plain HTTPS origin.', 'De Remote Play-worker vereist een zuivere HTTPS-origin.'));
   }
   return origin.origin;
 }
@@ -41,8 +60,8 @@ function timingSafeHex(actual, expected) {
 }
 function encodePayload(value) { return Buffer.from(JSON.stringify(value == null ? {} : value), 'utf8').toString('base64'); }
 function decodePayload(value, maxBytes = 64 * 1024) {
-  if (typeof value !== 'string' || value.length > Math.ceil(maxBytes * 4 / 3) + 8) throw new Error('Workerpayload is ongeldig of te groot.');
-  try { return JSON.parse(Buffer.from(value, 'base64').toString('utf8')); } catch (_) { throw new Error('Workerpayload is geen geldige JSON.'); }
+  if (typeof value !== 'string' || value.length > Math.ceil(maxBytes * 4 / 3) + 8) throw new Error(L('Worker payload is invalid or too large.', 'Workerpayload is ongeldig of te groot.'));
+  try { return JSON.parse(Buffer.from(value, 'base64').toString('utf8')); } catch (_) { throw new Error(L('Worker payload is not valid JSON.', 'Workerpayload is geen geldige JSON.')); }
 }
 
 function createWorkerRequestEnvelope({ workerId, key, path, payload = {}, timestamp = Date.now(), nonce = crypto.randomBytes(16).toString('hex') }) {
@@ -54,17 +73,17 @@ function createWorkerRequestEnvelope({ workerId, key, path, payload = {}, timest
 }
 
 function parseWorkerResponseEnvelope(envelope, { workerId, key, requestNonce, now = Date.now() } = {}) {
-  if (!envelope || envelope.schema !== 1 || envelope.workerId !== workerId || envelope.responseTo !== requestNonce) throw new Error('Ongeldig workerantwoord.');
-  if (!Number.isSafeInteger(Number(envelope.timestamp)) || Math.abs(now - Number(envelope.timestamp)) > WORKER_CLOCK_SKEW_MS) throw new Error('Workerantwoord valt buiten het toegestane tijdvenster.');
+  if (!envelope || envelope.schema !== 1 || envelope.workerId !== workerId || envelope.responseTo !== requestNonce) throw new Error(L('Invalid worker response.', 'Ongeldig workerantwoord.'));
+  if (!Number.isSafeInteger(Number(envelope.timestamp)) || Math.abs(now - Number(envelope.timestamp)) > WORKER_CLOCK_SKEW_MS) throw new Error(L('Worker response is outside the allowed time window.', 'Workerantwoord valt buiten het toegestane tijdvenster.'));
   const expected = hmac(Buffer.from(key, 'hex'), `response|${workerId}|${envelope.timestamp}|${envelope.nonce}|${requestNonce}|${envelope.payload}`);
-  if (!timingSafeHex(envelope.hmac, expected)) throw new Error('Workerantwoord heeft een ongeldige HMAC.');
+  if (!timingSafeHex(envelope.hmac, expected)) throw new Error(L('Worker response has an invalid HMAC.', 'Workerantwoord heeft een ongeldige HMAC.'));
   return decodePayload(envelope.payload);
 }
 
 function searchPacket() { return Buffer.from(`SRCH * HTTP/1.1\ndevice-discovery-protocol-version:${PS5_PROTOCOL_VERSION}\n`, 'ascii'); }
 function wakePacket(registrationKey) {
   const key = String(registrationKey || '').trim();
-  if (!/^[a-f0-9]{1,8}$/i.test(key)) throw new Error('Chiaki registration key moet 1 tot 8 hextekens bevatten.');
+  if (!/^[a-f0-9]{1,8}$/i.test(key)) throw new Error(L('Chiaki registration key must contain 1 to 8 hex characters.', 'Chiaki registration key moet 1 tot 8 hextekens bevatten.'));
   const credential = BigInt(`0x${key}`).toString(10);
   return Buffer.from(
     'WAKEUP * HTTP/1.1\n' +
@@ -135,8 +154,23 @@ function createRemotePlayService({
   const jobs = new Map();
   const usedNonces = new Map();
   let lastDiscovery = null;
+  let waking = null;
 
   const host = () => safeHost(settings.get('ftp.host', ''));
+  const targetKey = address => JSON.stringify([consoleProfiles?.activeId?.() || null, address]);
+  const targetId = key => crypto.createHash('sha256').update(key).digest('hex');
+  const consoleChanged = () => Object.assign(
+    new Error(L('The selected PS5 changed. Check Remote Play again.', 'De geselecteerde PS5 is gewijzigd. Controleer Remote Play opnieuw.')),
+    { code: 'REMOTE_PLAY_CONSOLE_CHANGED' },
+  );
+  const consoleTarget = (expectedId) => {
+    const address = host(), key = targetKey(address);
+    if (expectedId !== undefined && expectedId !== targetId(key)) throw consoleChanged();
+    return { address, key };
+  };
+  function assertTarget(target) {
+    if (consoleTarget().key !== target.key) throw consoleChanged();
+  }
   const hasRegistrationKey = () => consoleProfiles ? Boolean(consoleProfiles.getSecret('remotePlayKey')) : secrets.has('remotePlay.registrationKey');
   const getRegistrationKey = () => consoleProfiles ? consoleProfiles.getSecret('remotePlayKey') : secrets.get('remotePlay.registrationKey');
   const setRegistrationKey = value => consoleProfiles ? consoleProfiles.setSecret('remotePlayKey', value) : secrets.set('remotePlay.registrationKey', value);
@@ -213,24 +247,26 @@ function createRemotePlayService({
 
   function status() {
     const configuredHost = (() => { try { return host(); } catch (_) { return ''; } })();
+    const key = targetKey(configuredHost);
+    const discovery = lastDiscovery?.key === key && now() - lastDiscovery.observation.checkedAt < 30_000 ? lastDiscovery.observation : null;
     const workers = publicWorkers();
     const selected = String(settings.get('remotePlay.workerId', '') || '');
     return {
-      host: configuredHost, registrationKeyConfigured: hasRegistrationKey(),
+      host: configuredHost, targetId: configuredHost ? targetId(key) : null, registrationKeyConfigured: hasRegistrationKey(),
       nickname: safeText(settings.get('remotePlay.nickname', 'My PS5'), 80) || 'My PS5',
-      clientNickname: safeText(settings.get('remotePlay.clientNickname', lastDiscovery?.console?.name || ''), 80),
+      clientNickname: safeText(settings.get('remotePlay.clientNickname', discovery?.console?.name || ''), 80),
       displayMode: DISPLAY_MODES.includes(settings.get('remotePlay.displayMode', 'fullscreen')) ? settings.get('remotePlay.displayMode', 'fullscreen') : 'fullscreen',
       port: PS5_DISCOVERY_PORT, sessionPorts: [...PS5_SESSION_PORTS], protocolVersion: PS5_PROTOCOL_VERSION,
       secretStorage: 'AES-256-GCM', lanOnly: true, remoteStreamingEmbedded: false,
-      lastDiscovery, workers, selectedWorkerId: workers.some(item => item.id === selected) ? selected : (workers[0]?.id || null), jobs: publicJobs(),
+      lastDiscovery: discovery, waking: waking?.key === key, workers, selectedWorkerId: workers.some(item => item.id === selected) ? selected : (workers[0]?.id || null), jobs: publicJobs(),
     };
   }
 
   function companion() {
     const profile = status();
     return {
-      checkedAt: now(), officialProject: 'streetpea/chiaki-ng',
-      upstream: 'https://github.com/streetpea/chiaki-ng',
+      checkedAt: now(), officialProject: 'chiaki-ng/chiaki-ng',
+      upstream: 'https://github.com/chiaki-ng/chiaki-ng',
       setupGuide: 'https://streetpea.github.io/chiaki-ng/setup/configuration/',
       profile: { nickname: profile.nickname, clientNickname: profile.clientNickname, host: profile.host, console: 'PS5', registrationKeyConfigured: profile.registrationKeyConfigured },
       clients: [
@@ -244,7 +280,15 @@ function createRemotePlayService({
         { id: 'Lokale worker', ready: profile.workers.some(worker => worker.online), owner: 'chimera-worker', detail: 'De HMAC-gepairde worker beheert en start uitsluitend een hash-geverifieerde chiaki-ng-client.' },
         { id: 'chiaki-ng geregistreerd', ready: profile.workers.some(worker => worker.registeredHosts.includes(profile.clientNickname)), owner: 'chiaki-ng', detail: 'PSN Account-ID en Link Device-PIN blijven uitsluitend in de lokale chiaki-ng-configuratie.' },
       ],
-      streaming: { embedded: false, clientSide: true, orchestrated: true, reason: 'Beeld, audio, controller en haptics draaien native op het apparaat waar chiaki-ng en de controller aanwezig zijn; Chimera orkestreert en bewaakt de sessie.' },
+      client: {
+        latest: { version: UPSTREAM.chiakiNg.upstream.version, date: UPSTREAM.chiakiNg.upstream.date, checkedAt: UPSTREAM.chiakiNg.upstream.checkedAt, source: UPSTREAM.chiakiNg.upstream.source },
+        comparison: Object.fromEntries(profile.workers.map(worker => [worker.id, {
+          found: worker.client?.installed ? worker.client.version || null : null,
+          state: !worker.online ? 'offline' : !worker.client?.installed ? 'missing' : compareClientVersion(worker.client.version, UPSTREAM.chiakiNg.upstream.version),
+        }])),
+        setup: clientSetup(),
+      },
+      streaming: { embedded: false, clientSide: true, orchestrated: true, reason: L('Picture, sound and the controller run on the device where chiaki-ng and the controller are; Chimera starts and watches the session.', 'Beeld, audio, controller en haptics draaien native op het apparaat waar chiaki-ng en de controller aanwezig zijn; Chimera orkestreert en bewaakt de sessie.') },
       secretReturned: false,
     };
   }
@@ -255,19 +299,21 @@ function createRemotePlayService({
       schema: 2, generatedAt: new Date(now()).toISOString(), project: 'Chimera Remote Play',
       console: data.profile, official: { project: data.officialProject, upstream: data.upstream, setupGuide: data.setupGuide },
       install: data.clients,
-      notes: ['Registration key is intentionally not exported.', 'The Chimera worker never receives the PS5 registration key, PlayStation account ID, Link Device PIN, or Chimera login cookie.', 'Register the console once in the local chiaki-ng client; Chimera can then discover, wake, start, monitor, and stop the native session.'],
+      // Owner decision B3 (2026-11-15): Claude control (src/services/ps5-control) keeps its own Remote Play
+      // keys in Chimera's encrypted secrets; this note is about the helper for playing on a computer.
+      notes: ['Registration key is intentionally not exported.', 'The Chimera worker never receives the PS5 registration key, PlayStation account ID, Link Device PIN, or Chimera login cookie.', 'Claude control keeps its own Remote Play keys encrypted in Chimera (owner decision B3); they are not part of this export.', 'Register the console once in the local chiaki-ng client; Chimera can then discover, wake, start, monitor, and stop the native session.'],
     }, null, 2) + '\n';
   }
 
   function saveProfile({ nickname, clientNickname, registrationKey, displayMode, workerId } = {}) {
     const name = safeText(nickname || 'My PS5', 80);
-    if (!name) throw new Error('Geef het Remote Play-profiel een naam.');
+    if (!name) throw new Error(L('Give the Remote Play profile a name.', 'Geef het Remote Play-profiel een naam.'));
     const chiakiName = safeText(clientNickname, 80);
-    if (displayMode !== undefined && !DISPLAY_MODES.includes(displayMode)) throw new Error('Ongeldige Remote Play-weergavemodus.');
-    if (workerId !== undefined && workerId !== '' && !storedWorkers().some(worker => worker.id === workerId)) throw new Error('Remote Play-worker niet gevonden.');
+    if (displayMode !== undefined && !DISPLAY_MODES.includes(displayMode)) throw new Error(L('Invalid Remote Play display mode.', 'Ongeldige Remote Play-weergavemodus.'));
+    if (workerId !== undefined && workerId !== '' && !storedWorkers().some(worker => worker.id === workerId)) throw new Error(L('Remote Play worker not found.', 'Remote Play-worker niet gevonden.'));
     if (registrationKey !== undefined && registrationKey !== '') {
       const key = String(registrationKey).trim().toUpperCase();
-      if (!/^[A-F0-9]{1,8}$/.test(key)) throw new Error('Chiaki registration key moet 1 tot 8 hextekens bevatten.');
+      if (!/^[A-F0-9]{1,8}$/.test(key)) throw new Error(L('Chiaki registration key must contain 1 to 8 hex characters.', 'Chiaki registration key moet 1 tot 8 hextekens bevatten.'));
       setRegistrationKey(key);
     }
     settings.set('remotePlay.nickname', name);
@@ -277,28 +323,52 @@ function createRemotePlayService({
     return status();
   }
 
-  async function discover() {
+  async function discoverTarget(target) {
+    assertTarget(target);
     const startedAt = now();
-    const response = await udpExchangeImpl(host(), searchPacket(), { waitForResponse: true, timeoutMs: 2_000 });
-    lastDiscovery = { checkedAt: now(), online: Boolean(response), latencyMs: response?.latencyMs ?? Math.max(0, now() - startedAt), ...(response || { state: 'offline', status: 0, headers: {}, console: {} }) };
-    if (lastDiscovery.console?.name && !settings.get('remotePlay.clientNickname', '')) settings.set('remotePlay.clientNickname', lastDiscovery.console.name);
-    return lastDiscovery;
+    const response = await udpExchangeImpl(target.address, searchPacket(), { waitForResponse: true, timeoutMs: 2_000 });
+    assertTarget(target);
+    const observation = { checkedAt: now(), online: Boolean(response), latencyMs: response?.latencyMs ?? Math.max(0, now() - startedAt), ...(response || { state: 'offline', status: 0, headers: {}, console: {} }) };
+    lastDiscovery = { key: target.key, observation };
+    if (observation.console?.name && !settings.get('remotePlay.clientNickname', '')) settings.set('remotePlay.clientNickname', observation.console.name);
+    return observation;
   }
 
-  async function wake({ timeoutMs = 30_000 } = {}) {
+  async function discover() { return discoverTarget(consoleTarget()); }
+
+  async function wakeTarget(target, timeoutMs) {
+    const check = async () => {
+      try { return await discoverTarget(target); }
+      catch (error) {
+        assertTarget(target);
+        return { checkedAt: now(), state: 'offline', online: false };
+      }
+    };
+    const before = await check();
+    const result = { host: target.address, before, port: PS5_DISCOVERY_PORT, secretReturned: false };
+    assertTarget(target);
+    if (before.state === 'ready') return { ...result, ok: true, alreadyReady: true, ready: true, sent: false, checkedAt: now(), after: before };
     const key = getRegistrationKey();
-    if (!key) throw new Error('Sla eerst de Chiaki registration key versleuteld op.');
-    const before = await discover().catch(() => ({ state: 'offline', online: false }));
-    if (before.state === 'ready') return { ok: true, alreadyReady: true, ready: true, sent: false, checkedAt: now(), host: host(), before, port: PS5_DISCOVERY_PORT, secretReturned: false };
-    await udpExchangeImpl(host(), wakePacket(key), { waitForResponse: false, timeoutMs: 2_000 });
-    const deadline = now() + Math.max(2_000, Math.min(45_000, Number(timeoutMs) || 30_000));
+    if (!key) throw new Error(L('Save the Chiaki registration key encrypted first.', 'Sla eerst de Chiaki registration key versleuteld op.'));
+    await udpExchangeImpl(target.address, wakePacket(key), { waitForResponse: false, timeoutMs: 2_000 });
+    const sentAt = now();
+    const deadline = sentAt + Math.max(2_000, Math.min(45_000, Number(timeoutMs) || 30_000));
     let after = before;
     while (now() < deadline) {
       await sleep(1_000);
-      after = await discover().catch(() => ({ checkedAt: now(), state: 'offline', online: false }));
+      after = await check();
       if (after.state === 'ready') break;
     }
-    return { ok: after.state === 'ready', sent: true, ready: after.state === 'ready', sentAt: now(), host: host(), before, after, port: PS5_DISCOVERY_PORT, secretReturned: false };
+    return { ...result, ok: after.state === 'ready', sent: true, ready: after.state === 'ready', sentAt, after };
+  }
+
+  async function wake({ timeoutMs = 30_000, targetId: expectedId } = {}) {
+    const target = consoleTarget(expectedId);
+    if (waking?.key === target.key) return waking.promise;
+    const attempt = { key: target.key, promise: wakeTarget(target, timeoutMs) };
+    waking = attempt;
+    try { return await attempt.promise; }
+    finally { if (waking === attempt) waking = null; }
   }
 
   function pairWorker({ label, serverOrigin } = {}) {
@@ -310,9 +380,9 @@ function createRemotePlayService({
       secrets.set(workerKeyName(superseded.id), '');
       secrets.set(enrollKeyName(superseded.id), '');
       settings.set(`remotePlay.worker:${superseded.id}:enrollmentExpiresAt`, 0);
-      for (const [jobId, job] of jobs) if (job.workerId === superseded.id && ['queued', 'dispatched'].includes(job.status)) jobs.set(jobId, { ...job, status: 'cancelled', completedAt: now(), error: 'Niet-voltooide workerinschrijving vervangen.' });
+      for (const [jobId, job] of jobs) if (job.workerId === superseded.id && ['queued', 'dispatched'].includes(job.status)) jobs.set(jobId, { ...job, status: 'cancelled', completedAt: now(), error: L('Replaced an unfinished worker enrollment.', 'Niet-voltooide workerinschrijving vervangen.') });
     }
-    if (items.length >= 4) throw new Error('Maximaal 4 Remote Play-workers. Verwijder eerst een oude worker.');
+    if (items.length >= 4) throw new Error(L('At most 4 Remote Play workers. Remove an old worker first.', 'Maximaal 4 Remote Play-workers. Verwijder eerst een oude worker.'));
     const id = `rpw-${crypto.randomBytes(8).toString('hex')}`;
     const createdAt = now();
     const worker = { id, label: workerLabel, createdAt, updatedAt: createdAt };
@@ -334,12 +404,12 @@ function createRemotePlayService({
 
   function removeWorker(id) {
     const workerId = String(id || '');
-    if (!storedWorkers().some(worker => worker.id === workerId)) throw new Error('Remote Play-worker niet gevonden.');
+    if (!storedWorkers().some(worker => worker.id === workerId)) throw new Error(L('Remote Play worker not found.', 'Remote Play-worker niet gevonden.'));
     saveWorkers(storedWorkers().filter(worker => worker.id !== workerId));
     secrets.set(workerKeyName(workerId), '');
     secrets.set(enrollKeyName(workerId), '');
     runtimes.delete(workerId);
-    for (const [jobId, job] of jobs) if (job.workerId === workerId && ['queued', 'dispatched'].includes(job.status)) jobs.set(jobId, { ...job, status: 'cancelled', completedAt: now(), error: 'Worker verwijderd.' });
+    for (const [jobId, job] of jobs) if (job.workerId === workerId && ['queued', 'dispatched'].includes(job.status)) jobs.set(jobId, { ...job, status: 'cancelled', completedAt: now(), error: L('Worker removed.', 'Worker verwijderd.') });
     if (settings.get('remotePlay.workerId', '') === workerId) settings.set('remotePlay.workerId', storedWorkers()[0]?.id || '');
     return status();
   }
@@ -351,52 +421,64 @@ function createRemotePlayService({
     const expiresAt = Number(settings.get(`remotePlay.worker:${id}:enrollmentExpiresAt`, 0));
     const supplied = String(enrollmentToken || '');
     if (!worker || !/^[a-f0-9]{64}$/i.test(supplied) || !/^[a-f0-9]{64}$/i.test(expected) || !crypto.timingSafeEqual(Buffer.from(supplied, 'hex'), Buffer.from(expected, 'hex')) || expiresAt < now()) {
-      throw Object.assign(new Error('Ongeldig of verlopen worker-inschrijftoken.'), { statusCode: 401 });
+      throw Object.assign(new Error(L('Invalid or expired worker enrollment token.', 'Ongeldig of verlopen worker-inschrijftoken.')), { statusCode: 401 });
     }
     const key = secrets.get(workerKeyName(id));
-    if (!/^[a-f0-9]{64}$/i.test(key)) throw Object.assign(new Error('Workerkey ontbreekt.'), { statusCode: 401 });
+    if (!/^[a-f0-9]{64}$/i.test(key)) throw Object.assign(new Error(L('Worker key is missing.', 'Workerkey ontbreekt.')), { statusCode: 401 });
     secrets.set(enrollKeyName(id), '');
     return { schema: 1, workerId: id, pairingKey: key, enrolledAt: now(), keyShownOnce: true };
   }
 
-  function queueJob(workerId, action, input = {}) {
+  function prepareJob(workerId, action, input = {}) {
     cleanup();
     if (!WORKER_ACTIONS.includes(action)) throw new Error('Onondersteunde Remote Play-workeractie.');
     const worker = publicWorkers().find(item => item.id === String(workerId || ''));
-    if (!worker || !worker.paired) throw new Error('Gepairde Remote Play-worker niet gevonden.');
-    if (!worker.online) throw new Error('Remote Play-worker is offline. Start of installeer de worker eerst.');
-    if (worker.busyJobId) throw new Error('Remote Play-worker voert al een actie uit.');
-    if ([...jobs.values()].some(job => job.workerId === worker.id && ['queued', 'dispatched'].includes(job.status))) throw new Error('Er staat al een Remote Play-actie voor deze worker open.');
-    const id = crypto.randomUUID();
-    const createdAt = now();
+    if (!worker || !worker.paired) throw new Error(L('Paired Remote Play worker not found.', 'Gepairde Remote Play-worker niet gevonden.'));
+    if (!worker.online) throw new Error(L('Remote Play worker is offline. Start or install the worker first.', 'Remote Play-worker is offline. Start of installeer de worker eerst.'));
+    if (worker.busyJobId) throw new Error(L('Remote Play worker is already running an action.', 'Remote Play-worker voert al een actie uit.'));
+    if ([...jobs.values()].some(job => job.workerId === worker.id && ['queued', 'dispatched'].includes(job.status))) throw new Error(L('A Remote Play action is already pending for this worker.', 'Er staat al een Remote Play-actie voor deze worker open.'));
     const payload = {};
     if (action === 'diagnose' || action === 'start-session') payload.host = host();
     if (action === 'start-session') {
+      if (worker.session.active) throw new Error(L('Remote Play is already active on this device.', 'Remote Play is al actief op dit apparaat.'));
       const clientNickname = safeText(input.clientNickname || settings.get('remotePlay.clientNickname', ''), 80);
       const displayMode = DISPLAY_MODES.includes(input.displayMode) ? input.displayMode : status().displayMode;
-      if (!clientNickname) throw new Error('Selecteer eerst de exacte chiaki-ng consolenaam.');
-      if (!worker.client.installed) throw new Error('chiaki-ng is niet op de geselecteerde worker gevonden.');
-      if (worker.registeredHosts.length && !worker.registeredHosts.includes(clientNickname)) throw new Error(`chiaki-ng kent de console “${clientNickname}” niet. Open eerst de lokale registratie.`);
+      if (!clientNickname) throw new Error(L('Select the exact chiaki-ng console name first.', 'Selecteer eerst de exacte chiaki-ng consolenaam.'));
+      if (!worker.client.installed) throw new Error(L('chiaki-ng was not found on the selected worker.', 'chiaki-ng is niet op de geselecteerde worker gevonden.'));
+      if (worker.registeredHosts.length && !worker.registeredHosts.includes(clientNickname)) throw new Error(L(`chiaki-ng does not know the console “${clientNickname}”. Open the local registration first.`, `chiaki-ng kent de console “${clientNickname}” niet. Open eerst de lokale registratie.`));
       payload.clientNickname = clientNickname;
       payload.displayMode = displayMode;
     }
+    return { worker, payload };
+  }
+
+  function queueJob(workerId, action, input = {}) {
+    const { worker, payload } = prepareJob(workerId, action, input);
+    const id = crypto.randomUUID();
+    const createdAt = now();
     const job = { id, workerId: worker.id, action, payload, status: 'queued', createdAt, expiresAt: createdAt + JOB_TTL_MS };
     jobs.set(id, job);
     return { ...job, payload: undefined };
   }
 
   async function startSession(input = {}) {
-    if (input.confirmation !== 'START REMOTE PLAY') throw new Error('Typ exact: START REMOTE PLAY');
-    let consoleState = await discover();
-    if (consoleState.state === 'standby') {
-      if (input.wakeIfNeeded !== true) throw new Error('De PS5 staat in rustmodus. Bevestig dat Chimera de console eerst mag wekken.');
+    if (input.confirmation !== 'START REMOTE PLAY') throw new Error(L('Type exactly: START REMOTE PLAY', 'Typ exact: START REMOTE PLAY'));
+    const target = consoleTarget(input.targetId);
+    const workerId = String(input.workerId || status().selectedWorkerId || '');
+    prepareJob(workerId, 'start-session', input);
+    let consoleState = await discoverTarget(target);
+    if (consoleState.state === 'standby' && input.wakeIfNeeded !== true) throw Object.assign(
+      new Error(L('The PS5 is in rest mode. Confirm that Chimera may wake the console first.', 'De PS5 staat in rustmodus. Bevestig dat Chimera de console eerst mag wekken.')),
+      { code: 'REMOTE_PLAY_WAKE_REQUIRED' },
+    );
+    if (input.wakeIfNeeded === true && ['standby', 'offline'].includes(consoleState.state)) {
+      assertTarget(target);
       const wakeResult = await wake({ timeoutMs: 30_000 });
-      if (!wakeResult.ready) throw new Error('De PS5 werd niet tijdig gereed na het wakepakket.');
+      if (!wakeResult.ready) throw new Error(L('The PS5 did not become ready in time after the wake packet.', 'De PS5 werd niet tijdig gereed na het wakepakket.'));
       consoleState = wakeResult.after;
     }
-    if (consoleState.state !== 'ready') throw new Error('De PS5 is niet gereed voor een Remote Play-sessie.');
-    const profile = status();
-    const workerId = String(input.workerId || profile.selectedWorkerId || '');
+    assertTarget(target);
+    if (consoleState.state !== 'ready') throw new Error(L('The PS5 is not ready for a Remote Play session.', 'De PS5 is niet gereed voor een Remote Play-sessie.'));
     const job = queueJob(workerId, 'start-session', input);
     settings.set('remotePlay.workerId', workerId);
     if (input.clientNickname) settings.set('remotePlay.clientNickname', safeText(input.clientNickname, 80));
@@ -408,23 +490,23 @@ function createRemotePlayService({
     const action = String(input.action || '');
     const phrases = { 'open-client': 'OPEN CHIAKI', 'stop-session': 'STOP REMOTE PLAY', 'install-client': 'INSTALL CHIAKI', 'update-client': 'UPDATE CHIAKI' };
     if (phrases[action] && input.confirmation !== phrases[action]) throw new Error(`Typ exact: ${phrases[action]}`);
-    if (action === 'start-session') throw new Error('Gebruik de beveiligde Remote Play-startflow.');
+    if (action === 'start-session') throw new Error(L('Use the secured Remote Play start flow.', 'Gebruik de beveiligde Remote Play-startflow.'));
     return queueJob(input.workerId || status().selectedWorkerId, action, input);
   }
 
   function verifyWorkerEnvelope(pathname, envelope) {
-    if (!envelope || envelope.schema !== 1 || !/^[a-z0-9][a-z0-9-]{7,63}$/i.test(String(envelope.workerId || ''))) throw Object.assign(new Error('Ongeldig workerverzoek.'), { statusCode: 401 });
+    if (!envelope || envelope.schema !== 1 || !/^[a-z0-9][a-z0-9-]{7,63}$/i.test(String(envelope.workerId || ''))) throw Object.assign(new Error(L('Invalid worker request.', 'Ongeldig workerverzoek.')), { statusCode: 401 });
     const id = String(envelope.workerId);
     const keyHex = secrets.get(workerKeyName(id));
     if (!storedWorkers().some(worker => worker.id === id) || !/^[a-f0-9]{64}$/i.test(keyHex)) throw Object.assign(new Error('Onbekende worker.'), { statusCode: 401 });
     const timestamp = Number(envelope.timestamp);
-    if (!Number.isSafeInteger(timestamp) || Math.abs(now() - timestamp) > WORKER_CLOCK_SKEW_MS) throw Object.assign(new Error('Workerklok of tijdvenster is ongeldig.'), { statusCode: 401 });
-    if (!/^[a-f0-9]{32}$/i.test(String(envelope.nonce || ''))) throw Object.assign(new Error('Ongeldige workernonce.'), { statusCode: 401 });
+    if (!Number.isSafeInteger(timestamp) || Math.abs(now() - timestamp) > WORKER_CLOCK_SKEW_MS) throw Object.assign(new Error(L('Worker clock or time window is invalid.', 'Workerklok of tijdvenster is ongeldig.')), { statusCode: 401 });
+    if (!/^[a-f0-9]{32}$/i.test(String(envelope.nonce || ''))) throw Object.assign(new Error(L('Invalid worker nonce.', 'Ongeldige workernonce.')), { statusCode: 401 });
     const nonceKey = `${id}:${envelope.nonce}`;
     cleanup();
     if (usedNonces.has(nonceKey)) throw Object.assign(new Error('Workerverzoek is al verwerkt.'), { statusCode: 409 });
     const expected = hmac(Buffer.from(keyHex, 'hex'), `request|${pathname}|${id}|${timestamp}|${envelope.nonce}|${envelope.payload}`);
-    if (!timingSafeHex(envelope.hmac, expected)) throw Object.assign(new Error('Worker-HMAC is ongeldig.'), { statusCode: 401 });
+    if (!timingSafeHex(envelope.hmac, expected)) throw Object.assign(new Error(L('Worker HMAC is invalid.', 'Worker-HMAC is ongeldig.')), { statusCode: 401 });
     const payload = decodePayload(envelope.payload);
     usedNonces.set(nonceKey, now());
     return { id, keyHex, payload, requestNonce: envelope.nonce };
@@ -476,7 +558,7 @@ function createRemotePlayService({
   function handleWorkerRequest(pathname, body) {
     if (pathname === `${WORKER_API_PREFIX}/enroll`) return enrollWorker(body);
     if (pathname === `${WORKER_API_PREFIX}/poll`) return handleWorkerPoll(body);
-    throw Object.assign(new Error('Remote Play-workerendpoint niet gevonden.'), { statusCode: 404 });
+    throw Object.assign(new Error(L('Remote Play worker endpoint not found.', 'Remote Play-workerendpoint niet gevonden.')), { statusCode: 404 });
   }
 
   return {
@@ -488,6 +570,6 @@ function createRemotePlayService({
 
 module.exports = {
   createRemotePlayService, createWorkerRequestEnvelope, parseWorkerResponseEnvelope,
-  searchPacket, wakePacket, parseDiscoveryResponse, udpExchange,
+  searchPacket, wakePacket, parseDiscoveryResponse, udpExchange, compareClientVersion,
   PS5_DISCOVERY_PORT, PS5_SESSION_PORTS, PS5_PROTOCOL_VERSION, WORKER_API_PREFIX, WORKER_ACTIONS, DISPLAY_MODES,
 };

@@ -25,9 +25,19 @@ test('v3 main view pushes bounds and filters into SQL with constant query count'
   assert.equal(page.limit, 200); assert.equal(page.offset, 40); assert.equal(page.items.length, 200); assert.equal(page.total, 5000); assert.equal(page.hasMore, true);
   assert.equal(db.queries.length, 7, 'title page must use one count, one page and five bounded bulk queries');
   assert.match(db.queries[0], /LOWER\(/); assert.match(db.queries[0], /EXISTS \(SELECT 1 FROM console_installs/); assert.match(db.queries[0], /EXISTS \(SELECT 1 FROM local_copies/);
-  for (const query of db.queries.filter(sql => /\n\s*FROM (?:local_copies|console_installs)|FROM v_(?:title_availability|protection_health)/.test(sql))) {
-    assert.match(query, /title_id IN \(/, 'child materialization must be limited to current page IDs');
-    assert.ok((query.match(/\d+/g) || []).length <= 210, 'bounded title ID fan-out exceeded');
+  const aggregates = db.queries.find(sql => /SUM\(CASE WHEN source=/.test(sql));
+  assert.match(aggregates, /FROM backups WHERE game_id IN \(/);
+  assert.match(aggregates, /FROM game_firmware WHERE game_id IN \(/);
+  assert.match(aggregates, /FROM cheat_files WHERE cusa_id IN \(/);
+  const childQueries = db.queries.filter(sql => /\n\s*FROM (?:local_copies|console_installs)|FROM v_(?:title_availability|protection_health)|page-(?:availability|protection)/.test(sql));
+  assert.equal(childQueries.length, 4, 'copies, installs, availability and protection');
+  for (const query of childQueries) {
+    assert.match(query, /id IN \(/, 'child materialization must be limited to current page IDs');
+    assert.doesNotMatch(query, /FROM v_(?:title_availability|protection_health)/, 'the views aggregate every title; the page groups only its own');
+    // Count the page ID lists themselves, not every constant in the SQL.
+    const lists = [...query.matchAll(/IN \(([\d,\s]+)\)/g)].map(match => match[1].split(',').length);
+    assert.equal(lists.length, 1, 'the page ID list appears once per query');
+    assert.ok(lists[0] <= 200, 'bounded title ID fan-out exceeded');
   }
 });
 
@@ -38,6 +48,14 @@ test('trophy and media views expose explicit bounded pagination contracts', () =
   assert.match(psn, /Math\.min\(100[\s\S]*LIMIT @limit OFFSET @offset/);
   assert.match(local, /Math\.min\(100[\s\S]*LIMIT @limit OFFSET @offset/);
   assert.match(media, /Math\.min\(500[\s\S]*pageItems = sourceItems\.slice\(offset, offset \+ limit\)/);
+});
+
+test('the Backups screen requests only titles that have a local copy record', () => {
+  const db = mockDatabase();
+  createV3LibraryService(db).list({ withLocalCopies: true, limit: 200 });
+  assert.match(db.queries[0], /EXISTS \(SELECT 1 FROM local_copies lc_records WHERE lc_records.title_id=t.id\)/);
+  const view = fs.readFileSync(path.join(__dirname, '../../src/renderer/backups.js'), 'utf8');
+  assert.match(view, /listLibraryTitles\(\{ withLocalCopies: true, limit: 200, offset \}\)/);
 });
 
 test('large v3 fixture uses required indexes within the query budget', async () => {

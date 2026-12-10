@@ -296,6 +296,7 @@ function makeLocalCopyRepository(db) {
     const versionSource = toText(input.versionSource, 'scan');
     const availabilityState = sanitizeAvailabilityState(input.availabilityState);
     const sizeBytes = input.sizeBytes === undefined || input.sizeBytes === null ? null : toInteger(input.sizeBytes);
+    const contentFingerprint = input.contentFingerprint ?? null;
     const scanRunId = input.scanRunId ? toInteger(input.scanRunId) : null;
     const payload = {
       subjectType: 'local_copy',
@@ -314,11 +315,11 @@ function makeLocalCopyRepository(db) {
     }
 
     const existing = findExistingCopy({ titleId, volumeId, copyType, relativePath });
-    if (existing && Number(existing.last_seen_at || 0) >= generation) {
+    if (existing && (Number(existing.last_seen_at || 0) >= generation || Number(existing.last_verified_at || 0) > generation)) {
       return { ok: false, reason: 'outdated-evidence', copy: sanitizePublicLocalCopy(existing) };
     }
 
-    const evidenceId = upsertVersionEvidence(db, payload);
+    const evidenceId = input.preserveVersion ? null : upsertVersionEvidence(db, payload);
     const versionSourceWithEvidence = evidenceId ? versionSource : 'scan';
     const versionSourceText = toText(versionSourceWithEvidence, 'scan');
 
@@ -326,10 +327,10 @@ function makeLocalCopyRepository(db) {
       db.runMutatingSqlWithParams(`
         INSERT INTO local_copies (
           title_id, volume_id, relative_path, copy_type, base_version, version_source,
-          size_bytes, scan_run_id, last_seen_at, availability_state, created_at, updated_at
+          size_bytes, content_fingerprint, scan_run_id, last_seen_at, availability_state, created_at, updated_at
         ) VALUES (
           @titleId, @volumeId, @relativePath, @copyType, @baseVersion, @versionSource,
-          @sizeBytes, @scanRunId, @generation, @availabilityState,
+          @sizeBytes, @contentFingerprint, @scanRunId, @generation, @availabilityState,
           datetime('now'), datetime('now')
         )
       `, {
@@ -340,6 +341,7 @@ function makeLocalCopyRepository(db) {
         baseVersion,
         versionSource: versionSourceText,
         sizeBytes,
+        contentFingerprint,
         scanRunId,
         generation,
         availabilityState,
@@ -355,11 +357,20 @@ function makeLocalCopyRepository(db) {
       return { ok: true, reason: 'inserted', copy: sanitizePublicLocalCopy(firstRow(inserted)) };
     }
 
+    const sizeChanged = sizeBytes != null && existing.size_bytes != null && sizeBytes !== existing.size_bytes;
+    const versionChanged = !input.preserveVersion && baseVersion && existing.base_version && baseVersion !== existing.base_version;
+    const fingerprintChanged = contentFingerprint && (existing.content_fingerprint
+      ? existing.content_fingerprint !== contentFingerprint
+      : Number(input.contentChangedAt || 0) > Number(existing.last_verified_at || 0));
+    const invalidate = Boolean(existing.last_verified_at && (sizeChanged || versionChanged || fingerprintChanged || input.observationMissing));
     db.runMutatingSqlWithParams(`
       UPDATE local_copies
          SET base_version = @baseVersion,
              version_source = @versionSource,
-             size_bytes = @sizeBytes,
+             size_bytes = COALESCE(@sizeBytes, size_bytes),
+             content_fingerprint = COALESCE(@contentFingerprint, content_fingerprint),
+             hash_state = CASE WHEN @invalidate THEN 'stale' ELSE hash_state END,
+             integrity_state = CASE WHEN @invalidate THEN 'needs_attention' ELSE integrity_state END,
              scan_run_id = @scanRunId,
              last_seen_at = @generation,
              availability_state = @availabilityState,
@@ -367,9 +378,11 @@ function makeLocalCopyRepository(db) {
        WHERE id = @id
     `, {
       id: toInteger(existing.id),
-      baseVersion,
-      versionSource: versionSourceText,
+      baseVersion: input.preserveVersion ? existing.base_version : baseVersion,
+      versionSource: input.preserveVersion ? existing.version_source : versionSourceText,
       sizeBytes,
+      contentFingerprint,
+      invalidate: Number(invalidate),
       scanRunId,
       generation,
       availabilityState,

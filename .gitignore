@@ -28,12 +28,12 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 .playwright-cli/
+.playwright-mcp/
+.codex-remote-attachments/
 playwright-report/
 test-results/
 coverage/
 .nyc_output/
-UFS2Tool/err.txt
-UFS2Tool/out.txt
 
 # ── Secrets & credentials (NEVER commit) ──────────────────────────────────────
 .env
@@ -116,9 +116,67 @@ desktop.ini
 .idea/
 .vscode/
 
-# ── Codex autonomous bundle exceptions ───────────────────────────────────────
-# Keep project-scoped Codex governance in this private autonomous bundle.
-!.codex/
-!/MASTERPROMPT_CODEX_SPARK_COPY_PASTE.txt
+# ── AI assistant and process files (local only, never published) ────────────
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+/.codex/
+/.claude/
+/.gemini/
+/.cursor/
+/.agents/
+/tasks/
+/artifacts/
+/docs/autonomous/
+/docs/superpowers/
+/scripts/autonomous/
+/AUTONOMY_STATUS.md
+/BLOCKERS.md
+/DECISIONS.md
+/PLANS.md
+/STATUS.md
+/VERIFICATION_REPORT.md
+/MASTERPROMPT_*
+/RESUME_*
+/START_*
+/README_CODEX_*
+/README-CODEX-*
 .autonomy-runtime/
 *.tmp-*
+
+# The PS5 app is built into the image; a local copy for trying it stays out of git.
+build/companion/
+/test-results/
+/playwright-report/
+
+# Third-party payloads from the private chimera-payloads repository (payloads.lock).
+/.cache/
+/UFS2Tool/
+/assets/ps5-diagnostics/a10/ps5upload-engine
+/assets/ps5-diagnostics/a10/ps5upload.elf
+/build/bdjb-template/bin/elfldr_1001.elf
+/build/bdjb-template/bin/elfldr_1200.elf
+/build/bdjb-template/payload.jar
+/build/bdjb-template/ps5_autoloader/ps5_killdiscplayer.elf
+/build/bdjb-template/ps5_autoloader/sonic-loader.elf
+/build/garlic/SystemStateManager.elf
+/build/garlic/garlic-savemgr.elf
+/build/garlic/ps5_autoloader/ftpsrv-ps5_v18.1.elf
+/build/garlic/ps5_autoloader/ftpsrv-ps5_v18.2.elf
+/build/garlic/ps5_autoloader/garlic-savemgr.elf
+/build/garlic/ps5_autoloader/klogsrv-ps5-0.72dr.elf
+/build/garlic/ps5_autoloader/kstuff.elf
+/build/garlic/ps5_autoloader/kstuff_1.6.7.elf
+/build/garlic/ps5_autoloader/kstuff_lite_1.00.elf
+/build/garlic/ps5_autoloader/ps5-backpork.elf
+/build/garlic/ps5_autoloader/shadowmount_1.4.elf
+/build/garlic/ps5_autoloader/shadowmountplus_1.5b2.elf
+/build/garlic/ps5_autoloader/shadowmountplus_1.5b3.elf
+/build/garlic/ps5_autoloader/shadowmountplus_1.6b3.elf
+/build/garlic/ps5_autoloader/zftpd-ps5-v1.2.1.bin
+/build/garlic/ps5_autoloader/zftpd-ps5-v1.2.1.elf
+/build/garlic/ps5_autoloader/zftpd-ps5-v1.3.0.bin
+/build/y2jb-template/elfldr-ps5-v0.23.1-148b71c.elf
+/build/y2jb-template/kexp-v0.5.1-2cc1a71.bin
+/build/y2jb-template/ps5_autoloader/pldmgr-v0.1.1.elf
+/vendor/ps5-playgo-stub/libScePlayGo.sprx

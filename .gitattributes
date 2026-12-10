@@ -1,0 +1,12 @@
+# Auto detect text files and perform LF normalization
+* text=auto
+*.sh text eol=lf
+payloads.lock text eol=lf
+src/database/migrations/*.js text eol=lf
+artifacts/chimera-audit-2026-11-22/release-*/*.json text eol=lf
+*.patch -whitespace text eol=lf
+# Vendored adapters are hash-pinned; keep their checked-out bytes identical on every platform.
+vendor/** text eol=lf
+# The resident programs are binaries: never touch their bytes.
+vendor/**/*.elf binary
+vendor/**/*.sprx binary

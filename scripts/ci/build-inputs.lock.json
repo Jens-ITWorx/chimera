@@ -1,0 +1,27 @@
+{
+  "bases": [
+    "mcr.microsoft.com/dotnet/sdk:10.0@sha256:72dd743782f2ae7e5476fd64f6a460045e3998dc862218b80e6944cba79a01b0",
+    "node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54",
+    "rust:1.93-bookworm@sha256:7c4ae649a84014c467d79319bbf17ce2632ae8b8be123ac2fb2ea5be46823f31",
+    "ubuntu:22.04@sha256:f64b2ffc2f10ab8f8505aa56b2664bd846cbb9df87c7e2532e30f7667021c0e6",
+    "ubuntu:24.04@sha256:9c7f200c07e3d4a03e7249d2c16bf66a51120fb876aa2242cf31451412543289"
+  ],
+  "actions": [
+    "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+    "https://gitea.com/actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+    "https://gitea.com/actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
+    "https://gitea.com/actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5"
+  ],
+  "revisions": {
+    "LIBARCHIVE_COMMIT": "03036ffa409a2aa1c5bbad35be2202641a040fda",
+    "PS5_PAYLOAD_SDK_SHA256": "ebfb0acb5260511951a80e17db41650c62d20a8caf8659a230b928dc85005984",
+    "PUP_UNPACKER_COMMIT": "005cccc908142c35ab7280e7f9eef8d5203c21e0",
+    "BDJ_SDK_COMMIT": "9c48049b920514388952ea89cda13fc940ff2183",
+    "LIBPROSPEROPKG_COMMIT": "9084c0e88cd8d7cd9c0b353b8b6b89f7d1cc4275",
+    "PS5UPLOAD_COMMIT": "1dad1cfa980c8dbb3bf211e72199c58ab7ef0330"
+  },
+  "patches": {
+    "tools/chimera-prospero-bridge/patches/0001-stream-large-package-assembly.patch": "65e04ca3462ef4e619d296d3656c3658a6083283102a38bfb69d095f369db135",
+    "payloads/ps5upload-rest-recovery/upstream.patch": "d6b730449a5b4c7b706ad44b1bc3e07b29c527da096843a11d1ffa6be190401a"
+  }
+}
