@@ -4,9 +4,20 @@
 
 Chimera keeps your game library, backup catalogue, transfer queue and console tools in one place. Run it as a protected browser app on a home server (Docker or Unraid), or as an Electron desktop app on Windows, macOS or Linux.
 
-![Chimera dashboard showing server status, games, transfers and backups](docs/assets/chimera-overview.jpg)
+[Run with Docker](#quick-start) · [Explore the library](#explore-the-library) · [Operator guide](docs/OPERATOR_GUIDE.md)
 
-*First-run dashboard of a fresh installation without a connected console.*
+![Chimera game library showing the fictional title Atlas of Echoes and filters for installed and backed-up games](docs/assets/library-demo.webp)
+
+## Explore the library
+
+Open **My games** to search by title or identifier and filter by platform, installation or backup state. Select a game to see its source and related records. These screenshots show the Gitea development build with a fictional title and no connected console.
+
+<details>
+<summary>See the setup and backup overview</summary>
+
+![Chimera overview showing the server connection, game library, and backup coverage](docs/assets/overview-demo.webp)
+
+</details>
 
 > Chimera is an independent project. It is not affiliated with or endorsed by Sony Interactive Entertainment. Use it only with consoles, games, backups and homebrew you are allowed to manage.
 
@@ -42,12 +53,14 @@ The interface is available in English (default) and Dutch.
 
 ## Quick start
 
+> The current public source snapshot cannot start a server from a clean checkout because the console-location module is missing. The setup steps below describe a complete source checkout.
+
 ### Docker (home server)
 
 Requirements: Docker with Compose, and an HTTPS reverse proxy for access from other devices.
 
 ```bash
-git clone <repository-url> chimera
+git clone https://github.com/Jens-ITWorx/chimera.git
 cd chimera
 cp .env.example .env
 
@@ -63,7 +76,7 @@ docker compose up --build -d
 
 Open your HTTPS address, enter the one-time bootstrap token, create the administrator account and choose the storage folders Chimera may manage.
 
-Chimera refuses to listen on a network address unless the HTTPS setup is complete (`CHIMERA_PUBLIC_ORIGIN`, `CHIMERA_TRUST_PROXY=1` and secure cookies). See [docs/DOCKER.md](docs/DOCKER.md), [docs/HTTPS.md](docs/HTTPS.md) and, for Unraid, [docs/UNRAID.md](docs/UNRAID.md).
+Chimera refuses to listen on a network address unless the HTTPS setup is complete (`CHIMERA_PUBLIC_ORIGIN`, `CHIMERA_TRUST_PROXY=1` and secure cookies). See the [operator guide](docs/OPERATOR_GUIDE.md) and [HTTPS setup](docs/HTTPS.md).
 
 Check that it is running:
 
@@ -145,17 +158,14 @@ observe → plan → confirm → stage → accepted → installed → launch ver
 
 An accepted upload is not proof of installation, and an installation is not proof that the game starts. Changing actions keep their source hash, target, confirmation and rollback information. Expert server commands need a recent login and a time-limited expert grant.
 
-More detail: [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) and [docs/TROPHY_SCOPE.md](docs/TROPHY_SCOPE.md).
+See the [security policy](SECURITY.md) and [trophy scope](docs/TROPHY_SCOPE.md).
 
 ## Documentation
 
-Start with the [documentation index](docs/README.md). The most used guides:
-
-- [Operator guide](docs/OPERATOR_GUIDE.md): setup, migrations and recovery
-- [Docker](docs/DOCKER.md), [Unraid](docs/UNRAID.md), [HTTPS](docs/HTTPS.md) and [deployment](docs/DEPLOYMENT.md)
-- [Data and backups](docs/DATA_AND_BACKUPS.md)
-- [Remote Play](docs/REMOTE_PLAY.md)
-- [User guide](docs/public/USER_GUIDE.md)
+- [Operator guide](docs/OPERATOR_GUIDE.md) covers setup, storage, migrations and recovery.
+- [HTTPS setup](docs/HTTPS.md) covers reverse-proxy configuration.
+- [Deployment guide](docs/DEPLOYMENT.md) explains how to update and recover an installation.
+- [Trophy scope](docs/TROPHY_SCOPE.md) describes the read-only trophy workflow.
 
 Some operator documents are written in Dutch.
 
